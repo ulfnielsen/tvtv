@@ -66,6 +66,10 @@ public final class RowStore: @unchecked Sendable {
     private let includesRowID: Bool
 
     /// Number of rows fetched per page. 10000.
+    /// Alias for the `rowid` pseudocolumn carried out of the inner page query.
+    /// Deliberately unlikely to collide with a real column name.
+    static let rowIDAlias = "__tvtv_rowid"
+
     public let pageSize: Int
 
     /// `COUNT(*)` of the view, computed once at init.
@@ -168,9 +172,26 @@ public final class RowStore: @unchecked Sendable {
         // (uncast — kept as BIGINT), so it never appears in the displayed
         // `columnNames`/cells but is available for `UPDATE … WHERE rowid = …`.
         if includesRowID {
-            projection += ", rowid"
+            projection += ", \"\(Self.rowIDAlias)\""
         }
-        let sql = "SELECT \(projection) FROM \"\(view)\"\(spec.whereClause)\(spec.orderBy) LIMIT \(limit) OFFSET \(offset)"
+
+        // LIMIT/OFFSET are applied in an INNER query, so the ::VARCHAR casts
+        // only run over the page's own rows.
+        //
+        // With the casts on the outer level (the obvious shape,
+        // `SELECT c::VARCHAR … FROM view … LIMIT n OFFSET m`) DuckDB evaluates
+        // the projection for every SKIPPED row too, and the cost grows with
+        // depth: on a 10M-row parquet, a page at OFFSET 4,990,000 measured
+        // 1.106s that way versus 0.344s like this — the same rows and the same
+        // casts, ~3x apart. Paging deep into a large file is the case this
+        // whole class exists to serve, so the shape matters.
+        //
+        // `rowid` is a pseudocolumn and is NOT included by `SELECT *`, so it is
+        // aliased out explicitly when editing.
+        let innerProjection = includesRowID ? "*, rowid AS \"\(Self.rowIDAlias)\"" : "*"
+        let inner = "SELECT \(innerProjection) FROM \"\(view)\""
+            + "\(spec.whereClause)\(spec.orderBy) LIMIT \(limit) OFFSET \(offset)"
+        let sql = "SELECT \(projection) FROM (\(inner))"
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }

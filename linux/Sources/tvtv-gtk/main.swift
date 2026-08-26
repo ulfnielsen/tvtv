@@ -285,6 +285,7 @@ final class App {
 
 @MainActor var app: App!
 var ticks = 0
+var elapsed = 0
 
 // MARK: - drawing helpers
 
@@ -1420,7 +1421,7 @@ let headless = arguments.contains("--headless")
 /// the `1900x1230` of `--size`) is mistaken for the file path.
 let valueFlags: Set<String> = [
     "--size", "--sort", "--search", "--exclude", "--move", "--sql", "--snapshot",
-    "--edit", "--save-to", "--attach", "--export-csv", "--complete", "--at",
+    "--edit", "--save-to", "--attach", "--export-csv", "--complete", "--at", "--watch",
 ]
 let filePath: String? = {
     var index = 0
@@ -1511,6 +1512,12 @@ let sizeArg: (width: Int32, height: Int32)? = {
 // boundary can be exercised directly.
 let atArg: Int? = {
     guard let i = arguments.firstIndex(of: "--at"), i + 1 < arguments.count else { return nil }
+    return Int(arguments[i + 1])
+}()
+// --watch <seconds>: after --at, poll WITHOUT blocking the main loop and report
+// how many visible rows are present each tick. Answers "does it ever catch up".
+let watchArg: Int? = {
+    guard let i = arguments.firstIndex(of: "--watch"), i + 1 < arguments.count else { return nil }
     return Int(arguments[i + 1])
 }()
 // --diag prints scroll geometry after the viewport is real, then exits.
@@ -1874,6 +1881,33 @@ if exportArg != nil {
         }
     }
     g_timeout_add(70, run, nil)
+}
+
+if watchArg != nil {
+    let tick: @convention(c) (gpointer?) -> gboolean = { _ in
+        MainActor.assumeIsolated {
+            // Re-read app.store every tick: the coordinator replaces the
+            // GridTableView (and its RowStore) on rebuild, so a captured one
+            // goes stale and would look permanently empty.
+            guard let app, app.viewportHeight > 0, let store = app.store else { return 1 }
+            if elapsed == 0, let atArg {
+                app.firstRow = atArg
+                gtk_adjustment_set_value(app.vadj, Double(atArg))
+            }
+            let span = app.visibleRowCount(height: app.viewportHeight) + 1
+            let upper = min(app.firstRow + span, store.totalRowCount)
+            app.ensureVisible(first: app.firstRow, last: upper)
+            let present = (app.firstRow..<upper).filter { store.row(at: $0) != nil }.count
+            print("t=\(elapsed * 100)ms  firstRow=\(app.firstRow)  present=\(present)/\(upper - app.firstRow)"
+                  + "  loadedPages=\(store.loadedRowRanges().count)"
+                  + "  store=\(UInt(bitPattern: ObjectIdentifier(store)) % 10000)")
+            fflush(stdout)
+            elapsed += 1
+            if elapsed > (watchArg ?? 0) * 10 { exit(0) }
+            return 1
+        }
+    }
+    g_timeout_add(100, tick, nil)
 }
 
 if wantsDiag {

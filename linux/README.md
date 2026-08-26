@@ -309,6 +309,14 @@ display at all, `gtk_init` fails, so CI needs Xvfb or a compositor.
 - **Query errors are vague.** duckdb-swift reports most failures as
   `connectionQueryError(reason: nil)` with no detail, so the message echoes the
   offending SQL because that is the only useful context available.
+- **Deep paging cost.** `RowStore` applies LIMIT/OFFSET in an inner query so
+  the `::VARCHAR` casts only run over the page's own rows; with the casts
+  outside, DuckDB evaluated them for every skipped row too (measured 1.106s vs
+  0.344s for a page at OFFSET 4,990,000 of a 10M-row parquet). What remains is
+  DuckDB counting past the offset — roughly 400ms for a deep page, ~1.2s when
+  the viewport straddles a page boundary and two pages load. Going faster than
+  that needs a different access path (a row-number range over a materialised
+  table) rather than OFFSET.
 - **Sorting very large files is slow, and this is not Linux-specific.**
   `RowStore` pages with `SELECT … ORDER BY … LIMIT n OFFSET m`, so *every page
   request re-sorts the whole view*. On the 5M-row fixture the first sorted page
