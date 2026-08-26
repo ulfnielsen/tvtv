@@ -15,6 +15,7 @@ let package = Package(
     products: [
         .library(name: "TVTVCore", targets: ["TVTVCore"]),
         .executable(name: "tvtv-linux", targets: ["tvtv-linux"]),
+        .executable(name: "tvtv-gtk", targets: ["tvtv-gtk"]),
     ],
     dependencies: [
         .package(path: ".build-deps/duckdb-swift-linux")
@@ -38,9 +39,15 @@ let package = Package(
             ],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
+        .systemLibrary(name: "CGtk", path: "Sources/CGtk", pkgConfig: "gtk4"),
         .executableTarget(
             name: "tvtv-linux",
             dependencies: ["TVTVCore", .product(name: "DuckDB", package: "duckdb-swift-linux")],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
+        .executableTarget(
+            name: "tvtv-gtk",
+            dependencies: ["TVTVCore", "CGtk", .product(name: "DuckDB", package: "duckdb-swift-linux")],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .testTarget(

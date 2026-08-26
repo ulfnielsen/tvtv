@@ -117,15 +117,52 @@ classes are too. `scripts/adapt-tests.py` moves isolation from the class to each
 method body via `MainActor.assumeIsolated`. The macOS tests stay the single
 source of truth; `linux/Tests/` is generated and gitignored.
 
+## The GTK4 grid (`tvtv-gtk`)
+
+The view-layer risk is **retired**. `tvtv-gtk` is a working GTK4 window that
+custom-draws the grid via Cairo/Pango over the real `RowStore`.
+
+Two findings changed the plan for the better:
+
+**No Swift GTK binding is needed.** A custom-drawn grid touches almost none of
+GTK's widget surface, so `Sources/CGtk` is a `systemLibrary` module map over
+`gtk/gtk.h` and Swift calls the C API directly. That removes the
+`rhx/SwiftGtk` dependency — previously the single largest risk in this port —
+along with its gobject-introspection build step. Only `libgtk-4-dev` is
+required; the introspection tooling is not.
+
+**Do not size the widget to the content.** At 100M rows a full-height widget
+would be 2e9 px tall and Cairo's coordinate space is 24.8 fixed point (~8.4M
+px). Instead the `GtkDrawingArea` stays viewport-sized and an explicit
+`GtkAdjustment` carries a **row index** rather than a pixel offset — the same
+trick `NSTableView` uses internally. Verified at 100,000,000 rows:
+
+```
+$ tvtv-gtk --headless
+rows: 100000000  columns: id, label, note, score
+drew 25 rows this frame (max 25) at firstRow=70762694
+```
+
+25 rows drawn while sitting 70 million rows deep: work per frame is constant in
+the row count.
+
+```sh
+tvtv-gtk                      # 100M synthetic rows
+tvtv-gtk <file.parquet|.csv>  # a real file
+tvtv-gtk --headless           # pump the loop, jump deep, report, exit
+```
+
+GTK needs *a* display server but not specifically X11 — this build links both
+the Wayland and X11 backends (and broadway); pick with `GDK_BACKEND`. With no
+display at all, `gtk_init` fails, so CI needs Xvfb or a compositor.
+
 ## Remaining work
 
-- **The view layer (~2,000 LOC).** `GridTableView`, `GridTableHeaderView`,
-  `RowContentView`, `MinimapOverlayView` custom-draw with `NSBezierPath` /
-  `NSString`. The intended target is `GtkDrawingArea` + Cairo/Pango, which maps
-  closely onto the existing "given a rect, draw cells" structure. **Unvalidated:**
-  the `rhx/SwiftGtk` bindings track GTK 4.22 but are effectively
-  single-maintainer. Spike a recycled 10k-row `GtkDrawingArea` before committing
-  — that is the risk that could still sink this.
+- **Grid features.** `tvtv-gtk` proves the drawing and scrolling model; it does
+  not yet have column resize/reorder, sort-on-header-click, the quick-filter
+  popover, in-grid search highlighting, the minimap, or cell editing. The logic
+  for all of these already exists and is tested in `DataGridCoordinator` — what
+  is missing is the GTK event plumbing into it.
 - **Vortex.** `rust/tvtv-vortex` builds clean on Linux (`cargo check` passes
   unmodified); only the Mach-O linker flags in `project.yml` (`-force_load`,
   `-undefined dynamic_lookup`) need ELF equivalents (`--whole-archive`).
