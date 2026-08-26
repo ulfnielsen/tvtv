@@ -152,6 +152,7 @@ tvtv-gtk <file.parquet|.csv>      # a real file
 tvtv-gtk <file> --sort 3:desc     # apply a sort at startup
 tvtv-gtk <file> --search note_42  # seed the search box
 tvtv-gtk <file> --exclude 'note:note_1,(null)'   # apply a quick filter
+tvtv-gtk <file> --move 3:0        # reorder a column
 tvtv-gtk <file> --snapshot o.png  # render offscreen to PNG and exit
 tvtv-gtk <file> --headless        # scripted scroll/sort/search check, then exit
 ```
@@ -173,8 +174,13 @@ resize a column, incremental search with a match counter — Return and
 Shift+Return step through matches, scrolling each into view — and the
 quick-filter popover on secondary-click of a header (a checklist of distinct
 values plus `(null)`; unchecked means excluded, and filtered columns get a ▾
-marker). Highlighting mirrors `RowContentView`: the focused match wins over
-other matches in the row.
+marker), drag-to-reorder columns, and a click-to-jump minimap. Highlighting
+mirrors `RowContentView`: the focused match wins over other matches in the row.
+
+A header press becomes a **sort** on release, or a **reorder** if it travels
+past `GridTableHeaderView.dragThreshold` first — so a sloppy click still sorts.
+The minimap's geometry is `MinimapOverlayView.indicatorFrame`, copied verbatim
+into the shim and covered by the ported tests.
 
 Opens parquet, csv, tsv, duckdb and db, matching `FilePreview`'s dispatch.
 
@@ -211,16 +217,18 @@ display at all, `gtk_init` fails, so CI needs Xvfb or a compositor.
 
 ## Remaining work
 
-- **Remaining grid features.** Still to wire up: column *reorder* (drag a header
-  onto another — `ColumnLayout.moveColumn` already exists), the minimap
-  (`MinimapOverlayView`'s geometry is already ported verbatim into the shim and
-  under test), and cell editing (`beginEditing` / `applyEdit` /
-  `commitInlineEdit` / `undoEdit`, plus save-back). In every case the logic is
-  already tested — what is missing is the GTK event plumbing.
+- **Cell editing** (`beginEditing` / `applyEdit` / `commitInlineEdit` /
+  `undoEdit`, plus save-back and Save As) is the main feature still unwired, and
+  the only one that writes to files.
+- **The SQL editor** — `runQuery` is ported; there is no editor UI.
 - **Vortex** (`.vtx`) — see above; the crate builds, the linking does not yet.
-- **A sort over 100M rows is a real DuckDB `ORDER BY`** and takes a while. The
-  grid stays responsive (paging is async) but the new store's first page can be
-  seconds away. There is no progress affordance yet.
+- **Sorting very large files is slow, and this is not Linux-specific.**
+  `RowStore` pages with `SELECT … ORDER BY … LIMIT n OFFSET m`, so *every page
+  request re-sorts the whole view*. On the 5M-row fixture the first sorted page
+  costs ~700 ms (release); a 100M-row synthetic sort did not finish inside a
+  9-minute budget in a **debug** build, which is where I stopped digging. The
+  macOS app pages the same way, so it is worth measuring there too. There is
+  also no progress affordance — a sort just looks stuck.
 - **Vortex.** `rust/tvtv-vortex` builds clean on Linux (`cargo check` passes
   unmodified); only the Mach-O linker flags in `project.yml` (`-force_load`,
   `-undefined dynamic_lookup`) need ELF equivalents (`--whole-archive`).

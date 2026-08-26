@@ -31,6 +31,11 @@ final class App {
     // Column resize drag
     var resizingColumn: Int?
     var resizeStartWidth: Double = 0
+    // Header press state: a press becomes a sort on release, or a reorder if
+    // it travels past GridTableHeaderView.dragThreshold first.
+    var pressedColumn: Int?
+    var didDragColumn = false
+    var minimapFrame: CGRect = .zero
     var drawnRows = 0
     var searchEntry: UnsafeMutablePointer<GtkWidget>?
     var statusLabel: UnsafeMutablePointer<GtkWidget>?
@@ -265,6 +270,41 @@ let drawFunc: @convention(c) (UnsafeMutablePointer<GtkDrawingArea>?, OpaquePoint
             showText(cr, text, label, cellX + cellPad, 3, cellW - cellPad * 2)
         }
 
+        // Minimap: scroll-position overview, bottom-right. The geometry is
+        // MinimapOverlayView's, copied verbatim into the shim and under test.
+        if let store = app.store, store.totalRowCount > 0 {
+            let size = MinimapOverlayView.size
+            let margin = MinimapOverlayView.containerMargin
+            let frame = CGRect(x: CGFloat(w) - size.width - margin,
+                               y: CGFloat(h) - size.height - margin,
+                               width: size.width, height: size.height)
+            app.minimapFrame = frame
+
+            setColor(cr, 0.98, 0.98, 0.99)
+            cairo_rectangle(cr, Double(frame.minX), Double(frame.minY),
+                            Double(frame.width), Double(frame.height))
+            cairo_fill_preserve(cr)
+            setColor(cr, 0.78, 0.78, 0.82)
+            cairo_set_line_width(cr, 1)
+            cairo_stroke(cr)
+
+            let inset = MinimapOverlayView.areaInset
+            let area = frame.insetBy(dx: inset, dy: inset)
+            let rows = CGFloat(store.totalRowCount)
+            let visible = CGFloat(app.visibleRowCount(height: h))
+            let contentWidth = max(columns.totalContentWidth, 1)
+            let indicator = MinimapOverlayView.indicatorFrame(
+                area: area,
+                fx: CGFloat(app.scrollX) / contentWidth,
+                fy: CGFloat(app.firstRow) / rows,
+                fw: min(1, CGFloat(w) / contentWidth),
+                fh: min(1, visible / rows))
+            setColor(cr, 0.35, 0.55, 0.85)
+            cairo_rectangle(cr, Double(indicator.minX), Double(indicator.minY),
+                            Double(indicator.width), Double(indicator.height))
+            cairo_fill(cr)
+        }
+
         pango_font_description_free(font)
         g_object_unref(UnsafeMutableRawPointer(text))
     }
@@ -297,43 +337,92 @@ let onPressed: @convention(c) (OpaquePointer?, Int32,
                                Double, Double, gpointer?) -> Void = { gesture, _, x, y, _ in
     MainActor.assumeIsolated {
         guard let app else { return }
+        // Minimap click-to-jump takes precedence over anything beneath it.
+        if app.minimapFrame.contains(CGPoint(x: x, y: y)), let store = app.store {
+            let inset = MinimapOverlayView.areaInset
+            let area = app.minimapFrame.insetBy(dx: inset, dy: inset)
+            let fy = min(max((CGFloat(y) - area.minY) / max(area.height, 1), 0), 1)
+            let target = Int(fy * CGFloat(store.totalRowCount))
+            let h = Double(gtk_widget_get_height(gtkWidget(app.area)))
+            app.firstRow = 0
+            app.scrollTo(row: target, height: h)
+            app.clampFirstRow(height: h)
+            gtk_adjustment_set_value(app.vadj, Double(app.firstRow))
+            app.redraw()
+            return
+        }
         guard y < headerHeight else { return }
         if let edge = columnEdge(at: x) {
             app.resizingColumn = edge
             app.resizeStartWidth = Double(app.layout?.displayWidths[edge] ?? 0)
             return
         }
-        // Plain header click -> sort, straight through the coordinator.
-        guard let display = column(at: x), let columns = app.layout else { return }
-        let source = columns.sourceIndex(displayIndex: display)
-        app.coordinator.toggleSort(columnSourceIndex: source)
-        app.attachHooks()
-        app.firstRow = 0
-        gtk_adjustment_set_value(app.vadj, 0)
-        var height: Int32 = 0
-        if let area = app.area { height = gtk_widget_get_height(area) }
-        app.syncAdjustments(height: Double(height))
-        app.redraw()
+        // Defer: this is a sort only if the press does not turn into a drag.
+        app.pressedColumn = column(at: x)
+        app.didDragColumn = false
     }
 }
 
 let onReleased: @convention(c) (OpaquePointer?, Int32,
                                 Double, Double, gpointer?) -> Void = { _, _, _, _, _ in
-    MainActor.assumeIsolated { app?.resizingColumn = nil }
+    MainActor.assumeIsolated {
+        guard let app else { return }
+        defer {
+            app.resizingColumn = nil
+            app.pressedColumn = nil
+            app.didDragColumn = false
+        }
+        guard app.resizingColumn == nil, !app.didDragColumn,
+              let display = app.pressedColumn, let columns = app.layout else { return }
+        app.coordinator.toggleSort(columnSourceIndex: columns.sourceIndex(displayIndex: display))
+        app.attachHooks()
+        app.firstRow = 0
+        gtk_adjustment_set_value(app.vadj, 0)
+        if let area = app.area {
+            app.syncAdjustments(height: Double(gtk_widget_get_height(area)))
+        }
+        app.redraw()
+    }
+}
+
+/// Pushes a mutated layout back through the coordinator's own reorder hook, so
+/// header and grid stay in step exactly as they do on macOS.
+@MainActor
+func applyLayout(_ columns: ColumnLayout) {
+    guard let app else { return }
+    app.coordinator.headerView?.columnLayout = columns
+    app.coordinator.headerView?.onColumnsReordered?(Array(0..<columns.columnCount))
+    app.coordinator.gridView?.columnLayout = columns
+    if let area = app.area {
+        app.syncAdjustments(height: Double(gtk_widget_get_height(area)))
+    }
+    app.redraw()
 }
 
 let onDragUpdate: @convention(c) (OpaquePointer?, Double, Double,
-                                  gpointer?) -> Void = { _, offsetX, _, _ in
+                                  gpointer?) -> Void = { gesture, offsetX, _, _ in
     MainActor.assumeIsolated {
-        guard let app, let display = app.resizingColumn, var columns = app.layout else { return }
-        let source = columns.sourceIndex(displayIndex: display)
-        columns.setWidth(CGFloat(app.resizeStartWidth + offsetX), forColumn: source)
-        app.coordinator.headerView?.columnLayout = columns
-        app.coordinator.gridView?.columnLayout = columns
-        var height: Int32 = 0
-        if let area = app.area { height = gtk_widget_get_height(area) }
-        app.syncAdjustments(height: Double(height))
-        app.redraw()
+        guard let app, var columns = app.layout else { return }
+
+        if let display = app.resizingColumn {
+            let source = columns.sourceIndex(displayIndex: display)
+            columns.setWidth(CGFloat(app.resizeStartWidth + offsetX), forColumn: source)
+            applyLayout(columns)
+            return
+        }
+
+        // Reorder: only once the press has travelled past the threshold, so a
+        // sloppy click still sorts.
+        guard let from = app.pressedColumn,
+              abs(offsetX) > Double(GridTableHeaderView.dragThreshold) else { return }
+        var startX: Double = 0
+        var startY: Double = 0
+        gtk_gesture_drag_get_start_point(gesture, &startX, &startY)
+        guard let to = column(at: startX + offsetX), to != from else { return }
+        columns.moveColumn(from: from, to: to)
+        app.pressedColumn = to
+        app.didDragColumn = true
+        applyLayout(columns)
     }
 }
 
@@ -570,6 +659,13 @@ let excludeArg: (column: String, values: Set<String>)? = {
     let values = spec[spec.index(after: colon)...].split(separator: ",").map(String.init)
     return (column, Set(values))
 }()
+// --move <from>:<to> reorders a column at startup (a drag cannot be scripted).
+let moveArg: (from: Int, to: Int)? = {
+    guard let i = arguments.firstIndex(of: "--move"), i + 1 < arguments.count else { return nil }
+    let parts = arguments[i + 1].split(separator: ":")
+    guard parts.count == 2, let from = Int(parts[0]), let to = Int(parts[1]) else { return nil }
+    return (from, to)
+}()
 // --search <term> seeds the search box at startup (tests/screenshots).
 let searchArg: String? = {
     guard let i = arguments.firstIndex(of: "--search"), i + 1 < arguments.count else { return nil }
@@ -724,6 +820,10 @@ MainActor.assumeIsolated {
     gtk_box_append(gtkCast(outer, to: GtkBox.self), gtkWidget(toolbar))
     gtk_box_append(gtkCast(outer, to: GtkBox.self), gtkWidget(grid))
     gtk_window_set_child(gtkCast(window, to: GtkWindow.self), gtkWidget(outer))
+    if let moveArg, var columns = app.layout {
+        columns.moveColumn(from: moveArg.from, to: moveArg.to)
+        applyLayout(columns)
+    }
     if let excludeArg {
         coordinator.setExcluded(excludeArg.values, forColumn: excludeArg.column)
         app.attachHooks()
@@ -798,6 +898,10 @@ if snapshotPath != nil {
             cairo_destroy(cr)
             cairo_surface_write_to_png(surface, path)
             cairo_surface_destroy(surface)
+            let order = (0..<(app.layout?.columnCount ?? 0)).map {
+                app.names[app.layout!.sourceIndex(displayIndex: $0)]
+            }
+            print("column order: \(order.joined(separator: ", "))")
             print("rows now: \(app.store?.totalRowCount ?? -1)"
                   + "  filtered columns: \(app.coordinator.headerView?.filteredColumns.sorted() ?? [])")
             print("wrote \(path)  firstRow=\(app.firstRow) "
