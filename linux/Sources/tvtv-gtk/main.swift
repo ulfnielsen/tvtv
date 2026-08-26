@@ -40,6 +40,10 @@ final class App {
     // adjustments are meaningless until these are real.
     var viewportWidth: Double = 0
     var viewportHeight: Double = 0
+    var vScrollbar: UnsafeMutablePointer<GtkWidget>?
+    var hScrollbar: UnsafeMutablePointer<GtkWidget>?
+    var saveButton: UnsafeMutablePointer<GtkWidget>?
+    var editButton: UnsafeMutablePointer<GtkWidget>?
     // Inline cell editor
     var editPopover: UnsafeMutablePointer<GtkWidget>?
     var editEntry: UnsafeMutablePointer<GtkWidget>?
@@ -201,6 +205,34 @@ final class App {
         gtk_adjustment_set_step_increment(hadj, 20)
 
         clampFirstRow(height: viewportHeight)
+
+        // GTK keeps an unscrollable scrollbar visible with its thumb filling
+        // the trough. Hide it instead -- an inert scrollbar reads as a bug.
+        //
+        // Only write when the value actually CHANGES: toggling visibility
+        // re-allocates the drawing area, which re-emits "resize" and calls
+        // straight back in here. Writing unconditionally is an infinite layout
+        // loop that starves the main loop and the window never maps.
+        setVisible(vScrollbar, Double(store.totalRowCount) > rows)
+        setVisible(hScrollbar, Double(layout.totalContentWidth) > viewportWidth)
+    }
+
+    private func setVisible(_ widget: UnsafeMutablePointer<GtkWidget>?, _ wanted: Bool) {
+        guard let widget else { return }
+        let current = gtk_widget_get_visible(widget) != 0
+        guard current != wanted else { return }
+        gtk_widget_set_visible(widget, wanted ? 1 : 0)
+    }
+
+    /// Toolbar state that depends on whether we are editing.
+    func updateToolbar() {
+        if let button = saveButton {
+            gtk_widget_set_visible(gtkWidget(button), coordinator.isEditing ? 1 : 0)
+        }
+        if let button = editButton {
+            gtk_button_set_label(gtkCast(button, to: GtkButton.self),
+                                 coordinator.isEditing ? "Stop editing" : "Edit")
+        }
     }
 }
 
@@ -714,6 +746,129 @@ let onSecondary: @convention(c) (OpaquePointer?, Int32, Double, Double,
         presentFilterPopover(displayIndex: display, anchorX: x)
     }
 }
+
+/// Open a file into the primary `data` view, replacing whatever is there --
+/// the toolbar's Open and Reload both land here.
+@MainActor
+func openPath(_ url: URL) {
+    guard let app else { return }
+    do {
+        removeVortexTemporary()
+        // A previously-ATTACHed database keeps `src` bound; drop it so a
+        // second open of a .duckdb file does not fail.
+        try? app.connection.execute("DROP VIEW IF EXISTS data")
+        try? app.connection.execute("DETACH src")
+        try openFile(app.connection, url.path)
+        let schema = try app.connection.query("SELECT * FROM data LIMIT 0")
+        let columns: [ColumnInfo] = (0..<Int(schema.columnCount)).map { index in
+            ColumnInfo(name: schema.columnName(at: DBInt(index)),
+                       sourceIndex: index,
+                       type: ColumnInfo.sqlTypeName(for: schema[DBInt(index)].underlyingDatabaseType))
+        }
+        app.fileURL = url
+        app.sourceColumns = columns
+        app.sourceView = "data"
+        app.currentViewName = "data"
+        app.coordinator.switchTo(view: "data", columns: columns)
+        app.attachHooks()
+        app.firstRow = 0
+        app.scrollX = 0
+        gtk_adjustment_set_value(app.vadj, 0)
+        gtk_adjustment_set_value(app.hadj, 0)
+        app.syncAdjustments()
+        app.updateTitle()
+        app.updateToolbar()
+        app.updateStatus()
+        app.redraw()
+    } catch {
+        FileHandle.standardError.write(
+            Data("tvtv-gtk: \(error.localizedDescription)\n".utf8))
+    }
+}
+
+let onOpenReady: @convention(c) (UnsafeMutablePointer<_GObject>?, OpaquePointer?,
+                                 UnsafeMutableRawPointer?) -> Void = { source, result, _ in
+    MainActor.assumeIsolated {
+        guard let source else { return }
+        var error: UnsafeMutablePointer<GError>? = nil
+        guard let file = gtk_file_dialog_open_finish(OpaquePointer(source), result, &error) else {
+            if let error { g_error_free(error) }
+            return
+        }
+        defer { g_object_unref(UnsafeMutableRawPointer(file)) }
+        guard let raw = g_file_get_path(file) else { return }
+        let path = String(cString: raw)
+        g_free(raw)
+        openPath(URL(fileURLWithPath: path))
+    }
+}
+
+// MARK: - toolbar actions
+
+@MainActor func presentOpen() {
+    guard let app, let window = app.window else { return }
+    gtk_file_dialog_open(gtk_file_dialog_new(), gtkCast(window, to: GtkWindow.self), nil,
+                         onOpenReady, nil)
+}
+
+@MainActor func presentAttach() {
+    guard let app, let window = app.window else { return }
+    gtk_file_dialog_open(gtk_file_dialog_new(), gtkCast(window, to: GtkWindow.self), nil,
+                         onAttachReady, nil)
+}
+
+@MainActor func presentExport() {
+    guard let app, let window = app.window else { return }
+    let dialog = gtk_file_dialog_new()
+    let base = app.fileURL?.deletingPathExtension().lastPathComponent ?? "export"
+    gtk_file_dialog_set_initial_name(dialog, "\(base).csv")
+    gtk_file_dialog_save(dialog, gtkCast(window, to: GtkWindow.self), nil, onExportReady, nil)
+}
+
+@MainActor func reloadFile() {
+    guard let app, let url = app.fileURL else { return }
+    openPath(url)
+}
+
+/// Toggle editing. Turning it OFF discards the edit table, as the macOS
+/// toolbar's pencil does.
+@MainActor func toggleEditing() {
+    guard let app else { return }
+    if app.coordinator.isEditing {
+        app.coordinator.switchTo(view: app.sourceView, columns: app.sourceColumns)
+        app.currentViewName = app.sourceView
+    } else {
+        _ = app.coordinator.beginEditing()
+    }
+    app.attachHooks()
+    app.firstRow = 0
+    app.syncAdjustments()
+    app.updateTitle()
+    app.updateToolbar()
+    app.redraw()
+}
+
+@MainActor func saveInPlace() {
+    guard let app, app.coordinator.isEditing, let url = app.fileURL else { return }
+    if let problem = app.writeEdits(toPath: url.path) {
+        FileHandle.standardError.write(Data("tvtv-gtk: \(problem)\n".utf8))
+    } else {
+        print("saved \(url.path)")
+    }
+}
+
+let onOpenClicked:   @convention(c) (OpaquePointer?, gpointer?) -> Void = { _, _ in
+    MainActor.assumeIsolated { presentOpen() } }
+let onAttachClicked: @convention(c) (OpaquePointer?, gpointer?) -> Void = { _, _ in
+    MainActor.assumeIsolated { presentAttach() } }
+let onReloadClicked: @convention(c) (OpaquePointer?, gpointer?) -> Void = { _, _ in
+    MainActor.assumeIsolated { reloadFile() } }
+let onExportClicked: @convention(c) (OpaquePointer?, gpointer?) -> Void = { _, _ in
+    MainActor.assumeIsolated { presentExport() } }
+let onEditClicked:   @convention(c) (OpaquePointer?, gpointer?) -> Void = { _, _ in
+    MainActor.assumeIsolated { toggleEditing() } }
+let onSaveClicked:   @convention(c) (OpaquePointer?, gpointer?) -> Void = { _, _ in
+    MainActor.assumeIsolated { saveInPlace() } }
 
 /// Export completion: chosen path -> COPY the current view to CSV.
 let onExportReady: @convention(c) (UnsafeMutablePointer<_GObject>?, OpaquePointer?,
@@ -1327,19 +1482,50 @@ MainActor.assumeIsolated {
     connect(sqlKeys, "key-pressed", unsafeBitCast(onSQLKey, to: GCallback.self))
     gtk_widget_add_controller(gtkWidget(sql), asController(sqlKeys))
 
+    // Toolbar buttons, matching the macOS toolbar: open, attach, reload,
+    // export, edit toggle, and save (shown only while editing).
+    func toolbarButton(_ label: String, _ tooltip: String,
+                       _ handler: @convention(c) (OpaquePointer?, gpointer?) -> Void
+    ) -> UnsafeMutablePointer<GtkWidget>? {
+        let button = gtk_button_new_with_label(label)
+        gtk_widget_set_tooltip_text(gtkWidget(button), tooltip)
+        connect(UnsafeMutableRawPointer(gtkWidget(button)), "clicked",
+                unsafeBitCast(handler, to: GCallback.self))
+        return button
+    }
+
+    let openButton   = toolbarButton("Open",   "Open a file (Ctrl+O)",            onOpenClicked)
+    let attachButton = toolbarButton("Attach", "Attach another file as a table",  onAttachClicked)
+    let reloadButton = toolbarButton("Reload", "Re-read the current file",        onReloadClicked)
+    let exportButton = toolbarButton("Export", "Export the current view to CSV (Ctrl+E)", onExportClicked)
+    let editButton   = toolbarButton("Edit",   "Edit cells \u{2014} double-click a cell", onEditClicked)
+    let saveButton   = toolbarButton("Save",   "Write edits back (Ctrl+S)",       onSaveClicked)
+    app.editButton = editButton
+    app.saveButton = saveButton
+
+    let buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4)
+    for button in [openButton, attachButton, reloadButton, exportButton, editButton, saveButton] {
+        gtk_box_append(gtkCast(buttons, to: GtkBox.self), gtkWidget(button))
+    }
+
     let toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6)
     gtk_widget_set_margin_top(gtkWidget(toolbar), 6)
     gtk_widget_set_margin_bottom(gtkWidget(toolbar), 6)
     gtk_widget_set_margin_start(gtkWidget(toolbar), 6)
     gtk_widget_set_margin_end(gtkWidget(toolbar), 6)
+    gtk_box_append(gtkCast(toolbar, to: GtkBox.self), gtkWidget(buttons))
     gtk_box_append(gtkCast(toolbar, to: GtkBox.self), gtkWidget(entry))
     gtk_box_append(gtkCast(toolbar, to: GtkBox.self), gtkWidget(status))
 
     let grid = gtk_grid_new()
     let gridPtr = gtkCast(grid, to: GtkGrid.self)
     gtk_grid_attach(gridPtr, gtkWidget(area), 0, 0, 1, 1)
-    gtk_grid_attach(gridPtr, gtkWidget(gtk_scrollbar_new(GTK_ORIENTATION_VERTICAL, vadj)), 1, 0, 1, 1)
-    gtk_grid_attach(gridPtr, gtkWidget(gtk_scrollbar_new(GTK_ORIENTATION_HORIZONTAL, hadj)), 0, 1, 1, 1)
+    let vBar = gtk_scrollbar_new(GTK_ORIENTATION_VERTICAL, vadj)
+    let hBar = gtk_scrollbar_new(GTK_ORIENTATION_HORIZONTAL, hadj)
+    app.vScrollbar = vBar
+    app.hScrollbar = hBar
+    gtk_grid_attach(gridPtr, gtkWidget(vBar), 1, 0, 1, 1)
+    gtk_grid_attach(gridPtr, gtkWidget(hBar), 0, 1, 1, 1)
     gtk_widget_set_hexpand(gtkWidget(grid), 1)
     gtk_widget_set_vexpand(gtkWidget(grid), 1)
     let outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0)
@@ -1423,6 +1609,7 @@ MainActor.assumeIsolated {
     }
     app.updateStatus()
     app.updateTitle()
+    app.updateToolbar()
     let onClose: @convention(c) (OpaquePointer?, gpointer?) -> gboolean = { _, _ in exit(0) }
     connect(UnsafeMutableRawPointer(gtkWidget(window)), "close-request",
             unsafeBitCast(onClose, to: GCallback.self))

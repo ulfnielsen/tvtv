@@ -187,9 +187,12 @@ Ctrl+Shift+S for Save As — and a **SQL box** that runs a query over the file a
 suggestions come from the ported `sqlCompletions`, so columns rank ahead of
 tables ahead of keywords.
 
-Ctrl+O attaches another parquet/csv/tsv as a queryable view named after the
-file (`DataSource.attach`'s sanitising rules), so it can be joined from the SQL
-box. Ctrl+E exports the current view to CSV.
+A toolbar carries the same actions as the macOS one — **Open, Attach, Reload,
+Export, Edit**, plus **Save** while editing. Attach registers another
+parquet/csv/tsv as a queryable view named after the file
+(`DataSource.attach`'s sanitising rules) so it can be joined from the SQL box.
+
+A scrollbar with nothing to scroll is **hidden**, not left inert.
 Highlighting mirrors `RowContentView`: the focused match wins over other
 matches in the row.
 
@@ -213,6 +216,19 @@ Ctrl+S is `COPY (SELECT * FROM data_edit) TO '<path>'`, matching `AppModel.save`
 
 A value that will not cast to the column's type is rejected and leaves the cell
 unchanged — `applyEdit` returns false and the dirty flag stays put.
+
+### Wayland vs X11 when capturing
+
+GTK picks its backend at runtime. On a Wayland session (`WAYLAND_DISPLAY` set)
+the window is a Wayland surface, so X tools — `xwininfo`, `xwd` — cannot see it
+and will report no window even though the app is running fine. Force the X11
+backend when you need to grab it:
+
+```sh
+env -u WAYLAND_DISPLAY GDK_BACKEND=x11 DISPLAY=:1 tvtv-gtk file.parquet
+```
+
+`--snapshot` renders offscreen and does not care either way.
 
 ### Running GTK alongside Swift concurrency
 
