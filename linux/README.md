@@ -188,7 +188,7 @@ past `GridTableHeaderView.dragThreshold` first — so a sloppy click still sorts
 The minimap's geometry is `MinimapOverlayView.indicatorFrame`, copied verbatim
 into the shim and covered by the ported tests.
 
-Opens parquet, csv, tsv, duckdb and db, matching `FilePreview`'s dispatch.
+Opens parquet, csv, tsv, duckdb, db and vtx.
 
 Like the macOS grid, search scans **loaded rows only** — never a SQL scan — so
 the count is "N matches in what has been paged in".
@@ -245,7 +245,6 @@ display at all, `gtk_init` fails, so CI needs Xvfb or a compositor.
 - **Query errors are vague.** duckdb-swift reports most failures as
   `connectionQueryError(reason: nil)` with no detail, so the message echoes the
   offending SQL because that is the only useful context available.
-- **Vortex** (`.vtx`) — see above; the crate builds, the linking does not yet.
 - **Sorting very large files is slow, and this is not Linux-specific.**
   `RowStore` pages with `SELECT … ORDER BY … LIMIT n OFFSET m`, so *every page
   request re-sorts the whole view*. On the 5M-row fixture the first sorted page
@@ -253,9 +252,18 @@ display at all, `gtk_init` fails, so CI needs Xvfb or a compositor.
   9-minute budget in a **debug** build, which is where I stopped digging. The
   macOS app pages the same way, so it is worth measuring there too. There is
   also no progress affordance — a sort just looks stuck.
-- **Vortex.** `rust/tvtv-vortex` builds clean on Linux (`cargo check` passes
-  unmodified); only the Mach-O linker flags in `project.yml` (`-force_load`,
-  `-undefined dynamic_lookup`) need ELF equivalents (`--whole-archive`).
-  `VortexReader.swift` is excluded until that is wired up.
+- **Vortex is wired up.** `rust/tvtv-vortex` builds unmodified; the Linux
+  targets link `libtvtv_vortex.a` with `--whole-archive`, the ELF counterpart of
+  `project.yml`'s Mach-O `-force_load`. `bootstrap.sh` builds it. Both FFI entry
+  points are exercised: `convertToParquet` (`.vtx` is transcoded to a temp
+  parquet and paged through DuckDB, as on macOS — the temp file is removed on
+  exit) and `loadPreview` (`tvtv-linux --vortex-preview`).
+
+  Generate a fixture with the crate's own example:
+
+  ```sh
+  cd rust/tvtv-vortex
+  cargo run --release --offline --example parquet_to_vtx -- in.parquet out.vtx
+  ```
 - **QuickLook** has no Linux analog; closest is a GNOME thumbnailer.
 - **Packaging.** The xcodegen / codesign / notarize pipeline is macOS-only.

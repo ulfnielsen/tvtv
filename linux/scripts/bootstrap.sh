@@ -33,6 +33,15 @@ else
     echo "    already patched, skipping"
 fi
 
+echo "==> tvtv-vortex (Rust staticlib)"
+if command -v cargo >/dev/null 2>&1; then
+    # Vortex support: VortexReader links libtvtv_vortex.a. The Linux targets use
+    # --whole-archive, the ELF counterpart of project.yml's Mach-O -force_load.
+    ( cd "$ROOT/rust/tvtv-vortex" && cargo build --release --lib )
+else
+    echo "    cargo not found -- .vtx support will fail to link" >&2
+fi
+
 echo "==> generating adapted tests"
 python3 "$LINUX/scripts/adapt-tests.py"
 

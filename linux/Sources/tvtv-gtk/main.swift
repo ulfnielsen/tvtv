@@ -903,6 +903,17 @@ let searchArg: String? = {
 let db = try Database(store: .inMemory)
 let conn = try db.connect()
 
+/// Temp parquet transcoded from a .vtx input. Removed via atexit so every exit
+/// path is covered -- the window's close handler, --snapshot and --headless all
+/// call exit() directly.
+var vortexTemporary: URL?
+
+func removeVortexTemporary() {
+    guard let temporary = vortexTemporary else { return }
+    try? FileManager.default.removeItem(at: temporary)
+    vortexTemporary = nil
+}
+
 struct OpenFailure: LocalizedError {
     let message: String
     var errorDescription: String? { message }
@@ -917,6 +928,14 @@ func openFile(_ conn: Connection, _ path: String) throws {
         try conn.execute("CREATE VIEW data AS SELECT * FROM read_parquet('\(escaped)')")
     case "csv", "tsv":
         try conn.execute("CREATE VIEW data AS SELECT * FROM read_csv('\(escaped)', auto_detect=true)")
+    case "vtx", "vortex":
+        // DuckDB cannot read Vortex; transcode to a temporary parquet and page
+        // that, which is what the macOS app does.
+        let parquet = try VortexReader.convertToParquet(URL(fileURLWithPath: path))
+        vortexTemporary = parquet
+        atexit { removeVortexTemporary() }
+        let escapedParquet = parquet.path.replacingOccurrences(of: "'", with: "''")
+        try conn.execute("CREATE VIEW data AS SELECT * FROM read_parquet('\(escapedParquet)')")
     case "duckdb", "db":
         try conn.execute("ATTACH '\(escaped)' AS src (READ_ONLY)")
         let tables = try conn.query("SELECT table_name FROM information_schema.tables "
@@ -928,7 +947,7 @@ func openFile(_ conn: Connection, _ path: String) throws {
         try conn.execute("CREATE VIEW data AS SELECT * FROM src.\"\(quoted)\"")
     case let ext:
         throw OpenFailure(message: "unsupported file type: .\(ext) "
-                          + "(parquet, csv, tsv, duckdb, db)")
+                          + "(parquet, csv, tsv, duckdb, db, vtx)")
     }
 }
 

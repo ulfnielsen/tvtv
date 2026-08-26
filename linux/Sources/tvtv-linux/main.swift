@@ -9,14 +9,16 @@ import TVTVCore
 //   tvtv-linux <file> [--rows N] [--sql "SELECT ..."]
 //   tvtv-linux --bench [--rows N]        synthetic paging benchmark
 //   tvtv-linux --gen <file> [--rows N]   write a parquet fixture
+//   tvtv-linux --vortex-preview <file.vtx>   VortexReader.loadPreview
 
 let usage = """
 usage:
   tvtv-linux <file> [--rows N] [--sql "SELECT ..."]
   tvtv-linux --bench [--rows N]
   tvtv-linux --gen <file> [--rows N]
+  tvtv-linux --vortex-preview <file.vtx> [--rows N]
 
-supported: .parquet  .csv  .tsv  .duckdb  .db
+supported: .parquet  .csv  .tsv  .duckdb  .db  .vtx
 """
 
 // MARK: - argument parsing
@@ -34,6 +36,9 @@ func takeValue(_ name: String) -> String? {
     return v
 }
 
+// Exercises VortexReader.loadPreview -- the other half of the Rust FFI, which
+// the transcode path (convertToParquet) never touches.
+let wantsVortexPreview = takeFlag("--vortex-preview")
 let wantsBench = takeFlag("--bench")
 let genPath = takeValue("--gen")
 let sqlArg = takeValue("--sql")
@@ -42,6 +47,22 @@ let rowLimit = Int(takeValue("--rows") ?? "") ?? (wantsBench || genPath != nil ?
 // MARK: - helpers
 
 /// Mirrors FilePreview's dispatch so RowStore can page the same file.
+/// Temp parquet transcoded from a .vtx input, if any.
+var vortexTemporary: URL?
+
+/// Vortex is not readable by DuckDB, so `.vtx` is transcoded to a temporary
+/// parquet first; every other format is opened directly.
+func resolve(_ url: URL) throws -> URL {
+    switch url.pathExtension.lowercased() {
+    case "vtx", "vortex":
+        let parquet = try VortexReader.convertToParquet(url)
+        vortexTemporary = parquet
+        return parquet
+    default:
+        return url
+    }
+}
+
 func attach(_ conn: Connection, _ url: URL) throws {
     let path = url.path.replacingOccurrences(of: "'", with: "''")
     switch url.pathExtension.lowercased() {
@@ -128,11 +149,13 @@ func generate(to path: String, rows: Int) throws {
     print("wrote \((size ?? 0) / 1_048_576) MB")
 }
 
-func inspect(_ url: URL) throws {
+func inspect(_ original: URL) throws {
+    let url = try resolve(original)
+    defer { if let t = vortexTemporary { try? FileManager.default.removeItem(at: t) } }
     let preview = try FilePreview.load(url: url, rowCap: 1)
-    let sizeAttr = try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int
+    let sizeAttr = try? FileManager.default.attributesOfItem(atPath: original.path)[.size] as? Int
     let mb = Double(sizeAttr.flatMap { $0 } ?? 0) / 1_048_576.0
-    print("\(url.lastPathComponent)  —  \(preview.totalRowCount) rows, "
+    print("\(original.lastPathComponent)  —  \(preview.totalRowCount) rows, "
           + "\(preview.columns.count) columns, " + String(format: "%.1f MB", mb))
     print()
     printTable(headers: ["column", "type"], rows: preview.columns.map { [$0.name, $0.type] })
@@ -237,6 +260,12 @@ do {
         try generate(to: path, rows: rowLimit)
     } else if wantsBench {
         try bench(rows: rowLimit)
+    } else if wantsVortexPreview, let file = args.first {
+        let preview = try VortexReader.loadPreview(url: URL(fileURLWithPath: file), rowCap: rowLimit)
+        print("vortex preview: \(preview.totalRowCount) rows, "
+              + "\(preview.columns.count) columns, truncated=\(preview.truncated)")
+        printTable(headers: preview.columns.map { "\($0.name):\($0.type)" },
+                   rows: preview.rows.map { $0.map { $0 ?? "NULL" } })
     } else if let file = args.first {
         try inspect(URL(fileURLWithPath: file))
     } else {

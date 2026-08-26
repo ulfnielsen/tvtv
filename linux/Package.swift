@@ -23,7 +23,7 @@ let package = Package(
     targets: [
         .target(
             name: "TVTVCore",
-            dependencies: [.product(name: "DuckDB", package: "duckdb-swift-linux")],
+            dependencies: ["CTvtvVortex", .product(name: "DuckDB", package: "duckdb-swift-linux")],
             exclude: [
                 // AppKit view layer -- to be replaced by the GTK4 port.
                 "DataGrid.swift",
@@ -33,27 +33,60 @@ let package = Package(
                 "MinimapOverlayView.swift",
                 "QuickFilterPopover.swift",
                 "RowContentView.swift",
-                // Needs the CTvtvVortex C target + the Rust staticlib; the crate
-                // itself builds clean on Linux, wiring it up is a separate step.
-                "VortexReader.swift",
             ],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .systemLibrary(name: "CGtk", path: "Sources/CGtk", pkgConfig: "gtk4"),
+        // C declarations for the tvtv-vortex Rust staticlib. Symbols are
+        // resolved when the executables link (see linkerSettings below).
+        .target(name: "CTvtvVortex"),
         .executableTarget(
             name: "tvtv-linux",
             dependencies: ["TVTVCore", .product(name: "DuckDB", package: "duckdb-swift-linux")],
-            swiftSettings: [.swiftLanguageMode(.v5)]
+            swiftSettings: [.swiftLanguageMode(.v5)],
+            linkerSettings: [
+                // ELF counterpart of project.yml's Mach-O `-force_load`: keep
+                // every object from the staticlib so the tvtv_vortex_* symbols
+                // survive, and link the Rust runtime's dependencies.
+                .unsafeFlags([
+                    "-L", "../rust/tvtv-vortex/target/release",
+                    "-Xlinker", "--whole-archive",
+                    "-ltvtv_vortex",
+                    "-Xlinker", "--no-whole-archive",
+                ])
+            ],
         ),
         .executableTarget(
             name: "tvtv-gtk",
             dependencies: ["TVTVCore", "CGtk", .product(name: "DuckDB", package: "duckdb-swift-linux")],
-            swiftSettings: [.swiftLanguageMode(.v5)]
+            swiftSettings: [.swiftLanguageMode(.v5)],
+            linkerSettings: [
+                // ELF counterpart of project.yml's Mach-O `-force_load`: keep
+                // every object from the staticlib so the tvtv_vortex_* symbols
+                // survive, and link the Rust runtime's dependencies.
+                .unsafeFlags([
+                    "-L", "../rust/tvtv-vortex/target/release",
+                    "-Xlinker", "--whole-archive",
+                    "-ltvtv_vortex",
+                    "-Xlinker", "--no-whole-archive",
+                ])
+            ],
         ),
         .testTarget(
             name: "TVTVCoreTests",
             dependencies: ["TVTVCore"],
-            swiftSettings: [.swiftLanguageMode(.v5)]
+            swiftSettings: [.swiftLanguageMode(.v5)],
+            linkerSettings: [
+                // ELF counterpart of project.yml's Mach-O `-force_load`: keep
+                // every object from the staticlib so the tvtv_vortex_* symbols
+                // survive, and link the Rust runtime's dependencies.
+                .unsafeFlags([
+                    "-L", "../rust/tvtv-vortex/target/release",
+                    "-Xlinker", "--whole-archive",
+                    "-ltvtv_vortex",
+                    "-Xlinker", "--no-whole-archive",
+                ])
+            ],
         ),
     ]
 )
