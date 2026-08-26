@@ -277,6 +277,14 @@ dispatchMain()
 
 Anything reusing this Swift core under GTK will hit the same wall.
 
+The front end must also **request every page the viewport spans**, not just the
+one holding the first row: `RowStore` pages at 10,000 rows, so a viewport
+straddling a boundary otherwise renders the tail of the loaded page and then
+blank. And it must call `GridTableView.onVisibleRowsChanged`, which is what
+drives the coordinator's prefetch and its debounced visible-row publish —
+without it, prefetch never runs and `visibleFirstRow`/`visibleLastRow` stay
+stale.
+
 Relatedly, the front end must **never** assign `RowStore.onPageLoaded` — the
 coordinator owns it. `GridTableView.onReloadVisible` is the repaint hook, and it
 must be re-attached after every sort/filter because the coordinator builds a new

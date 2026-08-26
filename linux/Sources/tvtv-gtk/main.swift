@@ -95,6 +95,36 @@ final class App {
         coordinator.headerView?.sortIndicator
     }
 
+    /// Rows the coordinator was last told about, so the range is published on
+    /// change rather than every frame (GridTableView.reportVisibleRows does the
+    /// same).
+    var lastReportedRange: ClosedRange<Int>?
+
+    /// Make sure EVERY page the viewport spans is requested, not just the one
+    /// holding the first row. A viewport straddling a page boundary otherwise
+    /// renders the tail of the loaded page and then blank rows.
+    func ensureVisible(first: Int, last: Int) {
+        guard let store, last > first else { return }
+        let pageSize = DataGridCoordinator.pageSize
+        var row = first
+        while row < last {
+            ensure(row)
+            row = ((row / pageSize) + 1) * pageSize      // next page boundary
+        }
+        _ = store
+    }
+
+    /// Hand the visible range to the coordinator, which drives prefetch and the
+    /// debounced visible-rows publish. Without this its prefetch never runs and
+    /// visibleFirstRow/visibleLastRow stay stale.
+    func reportVisibleRows(first: Int, last: Int) {
+        guard last >= first else { return }
+        let range = first...last
+        guard range != lastReportedRange else { return }
+        lastReportedRange = range
+        coordinator.gridView?.onVisibleRowsChanged?(first, last)
+    }
+
     /// Non-blocking: request the page and draw what is already there. The
     /// coordinator owns `onPageLoaded` -- overwriting it would break its own
     /// applyPageLoaded/recomputeMatches path -- and repaints us via
@@ -361,7 +391,10 @@ let drawFunc: @convention(c) (UnsafeMutablePointer<GtkDrawingArea>?, OpaquePoint
         let rowsPerPage = app.visibleRowCount(height: h) + 1
         let first = app.firstRow
         let last = min(first + rowsPerPage, app.store?.totalRowCount ?? 0)
-        if last > first { app.ensure(first) }
+        if last > first {
+            app.ensureVisible(first: first, last: last)
+            app.reportVisibleRows(first: first, last: last - 1)
+        }
         app.drawnRows = max(0, last - first)
 
         var y = headerHeight
@@ -1387,7 +1420,7 @@ let headless = arguments.contains("--headless")
 /// the `1900x1230` of `--size`) is mistaken for the file path.
 let valueFlags: Set<String> = [
     "--size", "--sort", "--search", "--exclude", "--move", "--sql", "--snapshot",
-    "--edit", "--save-to", "--attach", "--export-csv", "--complete",
+    "--edit", "--save-to", "--attach", "--export-csv", "--complete", "--at",
 ]
 let filePath: String? = {
     var index = 0
@@ -1473,6 +1506,12 @@ let sizeArg: (width: Int32, height: Int32)? = {
     let parts = arguments[i + 1].lowercased().split(separator: "x")
     guard parts.count == 2, let w = Int32(parts[0]), let h = Int32(parts[1]) else { return nil }
     return (w, h)
+}()
+// --at <row> scrolls to a specific row before --diag/--snapshot, so a page
+// boundary can be exercised directly.
+let atArg: Int? = {
+    guard let i = arguments.firstIndex(of: "--at"), i + 1 < arguments.count else { return nil }
+    return Int(arguments[i + 1])
 }()
 // --diag prints scroll geometry after the viewport is real, then exits.
 let wantsDiag = arguments.contains("--diag")
@@ -1852,6 +1891,25 @@ if wantsDiag {
                 print("\(label): value=\(Int(value)) upper=\(Int(upper)) page=\(Int(page))"
                       + "  firstRow=\(app.firstRow) drawn=\(app.drawnRows)"
                       + " lastRow=\(lastDrawn) of \(store.totalRowCount - 1)")
+            }
+            if let atArg {
+                app.firstRow = atArg
+                gtk_adjustment_set_value(app.vadj, Double(atArg))
+                while g_main_context_iteration(nil, 0) != 0 {}
+                let span = app.visibleRowCount(height: app.viewportHeight) + 1
+                let upper = min(app.firstRow + span, store.totalRowCount)
+                // Page loads are async; pump the loop until they land.
+                var waited = 0
+                var missing: [Int] = []
+                repeat {
+                    app.ensureVisible(first: app.firstRow, last: upper)
+                    while g_main_context_iteration(nil, 0) != 0 {}
+                    usleep(20000)
+                    waited += 1
+                    missing = (app.firstRow..<upper).filter { store.row(at: $0) == nil }
+                } while !missing.isEmpty && waited < 600
+                print("at row \(atArg): rows present=\(span - missing.count)/\(span)"
+                      + "  missing=\(missing.count)")
             }
             print("viewport: \(Int(app.viewportWidth))x\(Int(app.viewportHeight))"
                   + "  visibleRows=\(app.visibleRowCount(height: app.viewportHeight))")
