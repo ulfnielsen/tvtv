@@ -27,7 +27,9 @@ public final class GridTableView {
     public var editingEnabled: Bool = false
     public var onCommitEdit: ((_ row: Int, _ displayColumn: Int, _ newText: String) -> Void)?
 
-    private let rowStore: RowStore
+    /// Exposed so a Linux front end can read rows; the AppKit GridTableView
+    /// owns its store the same way.
+    public let rowStore: RowStore
 
     public init(rowStore: RowStore, columnLayout: ColumnLayout) {
         self.rowStore = rowStore

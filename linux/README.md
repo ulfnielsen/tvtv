@@ -147,10 +147,22 @@ drew 25 rows this frame (max 25) at firstRow=70762694
 the row count.
 
 ```sh
-tvtv-gtk                      # 100M synthetic rows
-tvtv-gtk <file.parquet|.csv>  # a real file
-tvtv-gtk --headless           # pump the loop, jump deep, report, exit
+tvtv-gtk                          # 100M synthetic rows
+tvtv-gtk <file.parquet|.csv>      # a real file
+tvtv-gtk <file> --sort 3:desc     # apply a sort at startup
+tvtv-gtk <file> --headless        # pump the loop, scroll, sort, report, exit
 ```
+
+**It is driven by the real `DataGridCoordinator`.** Sorting, column geometry and
+paging are not reimplemented — clicking a header calls `toggleSort`, which
+rebuilds the store through the same tested path the macOS app uses, and column
+hit-testing/resize goes through `ColumnLayout`. This file is event plumbing plus
+a Cairo/Pango draw routine.
+
+Working today: vertical + horizontal scrolling (wheel, scrollbars, and
+Up/Down/PageUp/PageDown/Home/End), click-a-header to cycle
+none → ascending → descending with a ▲/▼ indicator, and drag a header edge to
+resize a column.
 
 GTK needs *a* display server but not specifically X11 — this build links both
 the Wayland and X11 backends (and broadway); pick with `GDK_BACKEND`. With no
@@ -158,11 +170,13 @@ display at all, `gtk_init` fails, so CI needs Xvfb or a compositor.
 
 ## Remaining work
 
-- **Grid features.** `tvtv-gtk` proves the drawing and scrolling model; it does
-  not yet have column resize/reorder, sort-on-header-click, the quick-filter
-  popover, in-grid search highlighting, the minimap, or cell editing. The logic
-  for all of these already exists and is tested in `DataGridCoordinator` — what
-  is missing is the GTK event plumbing into it.
+- **Remaining grid features.** Still to wire up: column *reorder* (drag a header
+  onto another — `ColumnLayout.moveColumn` already exists), the quick-filter
+  popover (`setExcluded` / `fetchDistinctValues` are ported and tested; needs a
+  `GtkPopover`), in-grid search highlighting (`searchTerm` / `nextMatch` /
+  `matchCount` are ported), the minimap, and cell editing (`beginEditing` /
+  `commitInlineEdit`). In every case the logic is already tested — what is
+  missing is the GTK event plumbing.
 - **Vortex.** `rust/tvtv-vortex` builds clean on Linux (`cargo check` passes
   unmodified); only the Mach-O linker flags in `project.yml` (`-force_load`,
   `-undefined dynamic_lookup`) need ELF equivalents (`--whole-archive`).
