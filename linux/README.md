@@ -151,6 +151,7 @@ tvtv-gtk                          # 100M synthetic rows
 tvtv-gtk <file.parquet|.csv>      # a real file
 tvtv-gtk <file> --sort 3:desc     # apply a sort at startup
 tvtv-gtk <file> --search note_42  # seed the search box
+tvtv-gtk <file> --exclude 'note:note_1,(null)'   # apply a quick filter
 tvtv-gtk <file> --snapshot o.png  # render offscreen to PNG and exit
 tvtv-gtk <file> --headless        # scripted scroll/sort/search check, then exit
 ```
@@ -168,9 +169,14 @@ a Cairo/Pango draw routine.
 Working today: vertical + horizontal scrolling (wheel, scrollbars, and
 Up/Down/PageUp/PageDown/Home/End), click-a-header to cycle
 none → ascending → descending with a ▲/▼ indicator, drag a header edge to
-resize a column, and incremental search with a match counter — Return and
-Shift+Return step through matches, scrolling each into view. Highlighting
-mirrors `RowContentView`: the focused match wins over other matches in the row.
+resize a column, incremental search with a match counter — Return and
+Shift+Return step through matches, scrolling each into view — and the
+quick-filter popover on secondary-click of a header (a checklist of distinct
+values plus `(null)`; unchecked means excluded, and filtered columns get a ▾
+marker). Highlighting mirrors `RowContentView`: the focused match wins over
+other matches in the row.
+
+Opens parquet, csv, tsv, duckdb and db, matching `FilePreview`'s dispatch.
 
 Like the macOS grid, search scans **loaded rows only** — never a SQL scan — so
 the count is "N matches in what has been paged in".
@@ -206,12 +212,15 @@ display at all, `gtk_init` fails, so CI needs Xvfb or a compositor.
 ## Remaining work
 
 - **Remaining grid features.** Still to wire up: column *reorder* (drag a header
-  onto another — `ColumnLayout.moveColumn` already exists), the quick-filter
-  popover (`setExcluded` / `fetchDistinctValues` are ported and tested; needs a
-  `GtkPopover`), in-grid search highlighting (`searchTerm` / `nextMatch` /
-  `matchCount` are ported), the minimap, and cell editing (`beginEditing` /
-  `commitInlineEdit`). In every case the logic is already tested — what is
-  missing is the GTK event plumbing.
+  onto another — `ColumnLayout.moveColumn` already exists), the minimap
+  (`MinimapOverlayView`'s geometry is already ported verbatim into the shim and
+  under test), and cell editing (`beginEditing` / `applyEdit` /
+  `commitInlineEdit` / `undoEdit`, plus save-back). In every case the logic is
+  already tested — what is missing is the GTK event plumbing.
+- **Vortex** (`.vtx`) — see above; the crate builds, the linking does not yet.
+- **A sort over 100M rows is a real DuckDB `ORDER BY`** and takes a while. The
+  grid stays responsive (paging is async) but the new store's first page can be
+  seconds away. There is no progress affordance yet.
 - **Vortex.** `rust/tvtv-vortex` builds clean on Linux (`cargo check` passes
   unmodified); only the Mach-O linker flags in `project.yml` (`-force_load`,
   `-undefined dynamic_lookup`) need ELF equivalents (`--whole-archive`).

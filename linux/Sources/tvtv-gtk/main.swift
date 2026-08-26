@@ -34,6 +34,10 @@ final class App {
     var drawnRows = 0
     var searchEntry: UnsafeMutablePointer<GtkWidget>?
     var statusLabel: UnsafeMutablePointer<GtkWidget>?
+    // Quick-filter popover state
+    var filterPopover: UnsafeMutablePointer<GtkWidget>?
+    var filterColumnName: String?
+    var filterChecks: [(value: String, button: UnsafeMutablePointer<GtkWidget>?)] = []
 
     init(coordinator: DataGridCoordinator) { self.coordinator = coordinator }
 
@@ -77,6 +81,17 @@ final class App {
     }
 
     func redraw() { if let area { gtk_widget_queue_draw(area) } }
+
+    /// A filter can shrink the row count beneath the current scroll position,
+    /// so clamp before drawing rather than paging past the end.
+    func clampFirstRow(height: Double) {
+        guard let store else { return }
+        let maxFirst = max(0, store.totalRowCount - visibleRowCount(height: height))
+        if firstRow > maxFirst {
+            firstRow = maxFirst
+            gtk_adjustment_set_value(vadj, Double(firstRow))
+        }
+    }
 
     /// Scrolls so `row` sits inside the viewport, centring it when it is not.
     func scrollTo(row: Int, height: Double) {
@@ -154,6 +169,7 @@ let drawFunc: @convention(c) (UnsafeMutablePointer<GtkDrawingArea>?, OpaquePoint
         // Only the columns actually on screen, via the tested ColumnLayout.
         let xRange = CGFloat(app.scrollX)...CGFloat(app.scrollX + w)
         let visibleColumns = columns.columns(intersecting: xRange)
+        app.clampFirstRow(height: h)
         let rowsPerPage = app.visibleRowCount(height: h) + 1
         let first = app.firstRow
         let last = min(first + rowsPerPage, app.store?.totalRowCount ?? 0)
@@ -237,6 +253,9 @@ let drawFunc: @convention(c) (UnsafeMutablePointer<GtkDrawingArea>?, OpaquePoint
             let cellX = Double(columns.xPosition(displayIndex: display)) + dx
             let cellW = Double(columns.displayWidths[display])
             var label = names[source]
+            if app.coordinator.headerView?.filteredColumns.contains(source) == true {
+                label = "\u{25BE} " + label          // funnel-ish filter marker
+            }
             if let indicator, indicator.sourceIndex == source {
                 label += indicator.ascending ? "  \u{25B2}" : "  \u{25BC}"
                 setColor(cr, 0.05, 0.05, 0.08)
@@ -385,6 +404,114 @@ let onSearchKey: @convention(c) (OpaquePointer?, guint, guint,
     }
 }
 
+let onFilterApply: @convention(c) (OpaquePointer?, gpointer?) -> Void = { _, _ in
+    MainActor.assumeIsolated {
+        guard let app, let name = app.filterColumnName else { return }
+        // Unchecked means EXCLUDED, matching QuickFilterPopover's contract.
+        var excluded = Set<String>()
+        for entry in app.filterChecks {
+            guard let button = entry.button else { continue }
+            if gtk_check_button_get_active(gtkCast(button, to: GtkCheckButton.self)) == 0 {
+                excluded.insert(entry.value)
+            }
+        }
+        app.coordinator.setExcluded(excluded, forColumn: name)
+        app.attachHooks()          // setExcluded rebuilds the store
+        app.firstRow = 0
+        if let area = app.area {
+            app.syncAdjustments(height: Double(gtk_widget_get_height(area)))
+        }
+        gtk_adjustment_set_value(app.vadj, 0)
+        if let popover = app.filterPopover {
+            gtk_popover_popdown(gtkCast(popover, to: GtkPopover.self))
+        }
+        app.updateStatus()
+        app.redraw()
+    }
+}
+
+let onFilterCancel: @convention(c) (OpaquePointer?, gpointer?) -> Void = { _, _ in
+    MainActor.assumeIsolated {
+        guard let popover = app?.filterPopover else { return }
+        gtk_popover_popdown(gtkCast(popover, to: GtkPopover.self))
+    }
+}
+
+/// Builds and shows the quick-filter checklist for a header column. The values
+/// and the exclusion semantics come from the coordinator; this is presentation.
+@MainActor
+func presentFilterPopover(displayIndex: Int, anchorX: Double) {
+    guard let app, let columns = app.layout, let area = app.area else { return }
+    let source = columns.sourceIndex(displayIndex: displayIndex)
+    let names = app.names
+    guard source < names.count else { return }
+    let name = names[source]
+
+    let values = app.coordinator.fetchDistinctValues(forColumn: name, limit: 500)
+    let excluded = app.coordinator.excludedValues[name] ?? []
+
+    // Tear down any previous popover before building the next.
+    if let old = app.filterPopover {
+        gtk_widget_unparent(gtkWidget(old))
+        app.filterPopover = nil
+    }
+    app.filterColumnName = name
+    app.filterChecks = []
+
+    let list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2)
+    for value in [DataGridCoordinator.nullSentinel] + values {
+        let check = gtk_check_button_new_with_label(value)
+        gtk_check_button_set_active(gtkCast(check, to: GtkCheckButton.self),
+                                    excluded.contains(value) ? 0 : 1)
+        gtk_box_append(gtkCast(list, to: GtkBox.self), gtkWidget(check))
+        app.filterChecks.append((value, check))
+    }
+
+    let scroller = gtk_scrolled_window_new()
+    gtk_scrolled_window_set_child(OpaquePointer(gtkWidget(scroller)), gtkWidget(list))
+    gtk_widget_set_size_request(gtkWidget(scroller), 240, 280)
+
+    let cancel = gtk_button_new_with_label("Cancel")
+    let apply = gtk_button_new_with_label("Done")
+    connect(UnsafeMutableRawPointer(gtkWidget(cancel)), "clicked",
+            unsafeBitCast(onFilterCancel, to: GCallback.self))
+    connect(UnsafeMutableRawPointer(gtkWidget(apply)), "clicked",
+            unsafeBitCast(onFilterApply, to: GCallback.self))
+    let buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6)
+    gtk_widget_set_halign(gtkWidget(buttons), GTK_ALIGN_END)
+    gtk_box_append(gtkCast(buttons, to: GtkBox.self), gtkWidget(cancel))
+    gtk_box_append(gtkCast(buttons, to: GtkBox.self), gtkWidget(apply))
+
+    let title = gtk_label_new(name)
+    gtk_widget_set_halign(gtkWidget(title), GTK_ALIGN_START)
+    let content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8)
+    gtk_widget_set_margin_top(gtkWidget(content), 8)
+    gtk_widget_set_margin_bottom(gtkWidget(content), 8)
+    gtk_widget_set_margin_start(gtkWidget(content), 8)
+    gtk_widget_set_margin_end(gtkWidget(content), 8)
+    gtk_box_append(gtkCast(content, to: GtkBox.self), gtkWidget(title))
+    gtk_box_append(gtkCast(content, to: GtkBox.self), gtkWidget(scroller))
+    gtk_box_append(gtkCast(content, to: GtkBox.self), gtkWidget(buttons))
+
+    let popover = gtk_popover_new()
+    gtk_popover_set_child(gtkCast(popover, to: GtkPopover.self), gtkWidget(content))
+    gtk_widget_set_parent(gtkWidget(popover), gtkWidget(area))
+    var anchor = GdkRectangle(x: Int32(anchorX), y: 0, width: 1, height: Int32(headerHeight))
+    gtk_popover_set_pointing_to(gtkCast(popover, to: GtkPopover.self), &anchor)
+    app.filterPopover = popover
+    gtk_popover_popup(gtkCast(popover, to: GtkPopover.self))
+}
+
+/// Secondary click on a header opens that column's quick filter -- the same
+/// affordance GridTableHeaderView.onColumnFilterRequested uses on macOS.
+let onSecondary: @convention(c) (OpaquePointer?, Int32, Double, Double,
+                                 gpointer?) -> Void = { _, _, x, y, _ in
+    MainActor.assumeIsolated {
+        guard y < headerHeight, let display = column(at: x) else { return }
+        presentFilterPopover(displayIndex: display, anchorX: x)
+    }
+}
+
 let onVValue: @convention(c) (UnsafeMutablePointer<GtkAdjustment>?, gpointer?) -> Void = { adj, _ in
     MainActor.assumeIsolated {
         app?.firstRow = Int(gtk_adjustment_get_value(adj))
@@ -433,6 +560,16 @@ let snapshotPath: String? = {
     guard let i = arguments.firstIndex(of: "--snapshot"), i + 1 < arguments.count else { return nil }
     return arguments[i + 1]
 }()
+// --exclude <column>:<v1,v2,...> applies a quick filter at startup, which is
+// what the popover does on Done. Use "(null)" to exclude NULLs.
+let excludeArg: (column: String, values: Set<String>)? = {
+    guard let i = arguments.firstIndex(of: "--exclude"), i + 1 < arguments.count else { return nil }
+    let spec = arguments[i + 1]
+    guard let colon = spec.firstIndex(of: ":") else { return nil }
+    let column = String(spec[spec.startIndex..<colon])
+    let values = spec[spec.index(after: colon)...].split(separator: ",").map(String.init)
+    return (column, Set(values))
+}()
 // --search <term> seeds the search box at startup (tests/screenshots).
 let searchArg: String? = {
     guard let i = arguments.firstIndex(of: "--search"), i + 1 < arguments.count else { return nil }
@@ -442,13 +579,42 @@ let searchArg: String? = {
 let db = try Database(store: .inMemory)
 let conn = try db.connect()
 
-if let filePath {
-    let escaped = filePath.replacingOccurrences(of: "'", with: "''")
-    switch URL(fileURLWithPath: filePath).pathExtension.lowercased() {
+struct OpenFailure: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+/// Same dispatch as FilePreview / tvtv-linux, so every format the CLI opens
+/// works here too.
+func openFile(_ conn: Connection, _ path: String) throws {
+    let escaped = path.replacingOccurrences(of: "'", with: "''")
+    switch URL(fileURLWithPath: path).pathExtension.lowercased() {
+    case "parquet":
+        try conn.execute("CREATE VIEW data AS SELECT * FROM read_parquet('\(escaped)')")
     case "csv", "tsv":
         try conn.execute("CREATE VIEW data AS SELECT * FROM read_csv('\(escaped)', auto_detect=true)")
-    default:
-        try conn.execute("CREATE VIEW data AS SELECT * FROM read_parquet('\(escaped)')")
+    case "duckdb", "db":
+        try conn.execute("ATTACH '\(escaped)' AS src (READ_ONLY)")
+        let tables = try conn.query("SELECT table_name FROM information_schema.tables "
+                                    + "WHERE table_catalog = 'src' ORDER BY table_name LIMIT 1")
+        guard tables.rowCount > 0, let table = tables[0].cast(to: String.self)[0] else {
+            throw OpenFailure(message: "no tables in database")
+        }
+        let quoted = table.replacingOccurrences(of: "\"", with: "\"\"")
+        try conn.execute("CREATE VIEW data AS SELECT * FROM src.\"\(quoted)\"")
+    case let ext:
+        throw OpenFailure(message: "unsupported file type: .\(ext) "
+                          + "(parquet, csv, tsv, duckdb, db)")
+    }
+}
+
+if let filePath {
+    do {
+        try openFile(conn, filePath)
+    } catch {
+        FileHandle.standardError.write(
+            Data("tvtv-gtk: \(error.localizedDescription)\n".utf8))
+        exit(1)
     }
 } else {
     try conn.execute("""
@@ -505,6 +671,11 @@ MainActor.assumeIsolated {
     connect(click, "released", unsafeBitCast(onReleased, to: GCallback.self))
     gtk_widget_add_controller(gtkWidget(area), asController(click))
 
+    let secondary = gtk_gesture_click_new()
+    gtk_gesture_single_set_button(secondary, 3)          // GDK_BUTTON_SECONDARY
+    connect(secondary, "pressed", unsafeBitCast(onSecondary, to: GCallback.self))
+    gtk_widget_add_controller(gtkWidget(area), asController(secondary))
+
     let drag = gtk_gesture_drag_new()
     connect(drag, "drag-update", unsafeBitCast(onDragUpdate, to: GCallback.self))
     gtk_widget_add_controller(gtkWidget(area), asController(drag))
@@ -553,6 +724,11 @@ MainActor.assumeIsolated {
     gtk_box_append(gtkCast(outer, to: GtkBox.self), gtkWidget(toolbar))
     gtk_box_append(gtkCast(outer, to: GtkBox.self), gtkWidget(grid))
     gtk_window_set_child(gtkCast(window, to: GtkWindow.self), gtkWidget(outer))
+    if let excludeArg {
+        coordinator.setExcluded(excludeArg.values, forColumn: excludeArg.column)
+        app.attachHooks()
+        app.firstRow = 0                 // rows are renumbered by a filter
+    }
     if let searchArg {
         gtk_editable_set_text(OpaquePointer(gtkWidget(entry)), searchArg)
     }
@@ -622,6 +798,8 @@ if snapshotPath != nil {
             cairo_destroy(cr)
             cairo_surface_write_to_png(surface, path)
             cairo_surface_destroy(surface)
+            print("rows now: \(app.store?.totalRowCount ?? -1)"
+                  + "  filtered columns: \(app.coordinator.headerView?.filteredColumns.sorted() ?? [])")
             print("wrote \(path)  firstRow=\(app.firstRow) "
                   + "matches=\(app.coordinator.matchCount) "
                   + "current=\(app.coordinator.currentMatch.map { "row \($0.row) col \($0.col)" } ?? "-")")
@@ -639,6 +817,12 @@ if headless {
         MainActor.assumeIsolated {
             ticks += 1
             guard let app, let area = app.area else { return 0 }
+            // Hard cap: a sort over 100M rows is a real DuckDB ORDER BY and can
+            // take a while, but the check must never hang.
+            if ticks > 400 {
+                print("timed out waiting for the store (ticks=\(ticks))")
+                exit(1)
+            }
             let h = Double(gtk_widget_get_height(area))
             let searching = !app.coordinator.searchTermLower.isEmpty
 
@@ -674,7 +858,7 @@ if headless {
                 app.firstRow = 0
                 app.syncAdjustments(height: h)
                 app.redraw()
-            case 6...40:
+            case 6...:
                 // The rebuilt store pages in asynchronously; wait for row 0.
                 guard app.store?.row(at: 0) != nil else {
                     app.ensure(0)
