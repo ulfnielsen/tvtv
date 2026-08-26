@@ -1,0 +1,5 @@
+# Fetched + patched duckdb-swift checkout (see scripts/bootstrap.sh)
+.build-deps/
+# Test sources generated from Packages/TVTVCore/Tests by scripts/adapt-tests.py
+Tests/
+.build/

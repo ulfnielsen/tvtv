@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Prepare the Linux build: fetch + patch duckdb-swift, generate the adapted
+# tests. Idempotent; safe to re-run.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+LINUX="$ROOT/linux"
+DEPS="$LINUX/.build-deps"
+DUCKDB="$DEPS/duckdb-swift-linux"
+DUCKDB_TAG="v1.1.3"   # must match the exactVersion in project.yml / Package.swift
+
+echo "==> duckdb-swift $DUCKDB_TAG"
+if [ ! -d "$DUCKDB" ]; then
+    mkdir -p "$DEPS"
+    git clone --depth 1 --branch "$DUCKDB_TAG" \
+        https://github.com/duckdb/duckdb-swift.git "$DUCKDB"
+    rm -rf "$DUCKDB/.git"
+else
+    echo "    already present, skipping clone"
+fi
+
+# The patch is not idempotent, so only apply it if it has not been applied yet.
+if [ -f "$DUCKDB/Sources/DuckDB/Extensions/Column+TabularData.swift" ]; then
+    echo "==> applying patches/duckdb-swift-linux.patch"
+    #   1. Column+TabularData.swift imports TabularData, which is Apple-only.
+    #      TVTV never uses DataFrame, so the file is deleted outright.
+    #   2. Decimal+IntHuge.swift / CTypeUtilities.swift read Decimal's
+    #      _mantissa / _length / _exponent. Those are public on Apple's
+    #      Foundation but `internal` in swift-foundation, so the conversions are
+    #      reimplemented via description / arithmetic instead.
+    patch -d "$DUCKDB" -p1 --forward < "$LINUX/patches/duckdb-swift-linux.patch"
+else
+    echo "    already patched, skipping"
+fi
+
+echo "==> generating adapted tests"
+python3 "$LINUX/scripts/adapt-tests.py"
+
+echo
+echo "Bootstrap complete. Next:"
+echo "    cd linux && swift test                       # 143 tests"
+echo "    cd linux && swift run -c release tvtv-linux-demo"

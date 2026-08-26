@@ -1,0 +1,175 @@
+diff -ruN _a/Sources/DuckDB/Extensions/Column+TabularData.swift _b/Sources/DuckDB/Extensions/Column+TabularData.swift
+--- a/Sources/DuckDB/Extensions/Column+TabularData.swift	2026-08-26 14:13:09.452791127 +0200
++++ b/Sources/DuckDB/Extensions/Column+TabularData.swift	1970-01-01 01:00:00.000000000 +0100
+@@ -1,47 +0,0 @@
+-//
+-//  DuckDB
+-//  https://github.com/duckdb/duckdb-swift
+-//
+-//  Copyright © 2018-2024 Stichting DuckDB Foundation
+-//
+-//  Permission is hereby granted, free of charge, to any person obtaining a copy
+-//  of this software and associated documentation files (the "Software"), to
+-//  deal in the Software without restriction, including without limitation the
+-//  rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+-//  sell copies of the Software, and to permit persons to whom the Software is
+-//  furnished to do so, subject to the following conditions:
+-//
+-//  The above copyright notice and this permission notice shall be included in
+-//  all copies or substantial portions of the Software.
+-//
+-//  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+-//  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+-//  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+-//  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+-//  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+-//  FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+-//  IN THE SOFTWARE.
+-
+-#if canImport(TabularData)
+-
+-import TabularData
+-
+-@available(macOS 12, iOS 15, tvOS 15, watchOS 8, *)
+-public extension TabularData.Column {
+-  
+-  /// Creates a tabular data column initialized from a DuckDB column
+-  init(_ column: DuckDB.Column<WrappedElement>) {
+-    self.init(name: column.name, contents: column)
+-  }
+-}
+-
+-@available(macOS 12, iOS 15, tvOS 15, watchOS 8, *)
+-public extension TabularData.AnyColumn {
+-  
+-  /// Creates a type-erased tabular data column from a DuckDB column
+-  init<T>(_ column: DuckDB.Column<T>) {
+-    self = TabularData.Column(column).eraseToAnyColumn()
+-  }
+-}
+-
+-#endif
+diff -ruN _a/Sources/DuckDB/Extensions/Decimal+IntHuge.swift _b/Sources/DuckDB/Extensions/Decimal+IntHuge.swift
+--- a/Sources/DuckDB/Extensions/Decimal+IntHuge.swift	2026-08-26 14:13:09.452791127 +0200
++++ b/Sources/DuckDB/Extensions/Decimal+IntHuge.swift	2026-08-26 14:13:09.586732339 +0200
+@@ -1,73 +1,18 @@
+-//
+-//  DuckDB
+-//  https://github.com/duckdb/duckdb-swift
+-//
+-//  Copyright © 2018-2024 Stichting DuckDB Foundation
+-//
+-//  Permission is hereby granted, free of charge, to any person obtaining a copy
+-//  of this software and associated documentation files (the "Software"), to
+-//  deal in the Software without restriction, including without limitation the
+-//  rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+-//  sell copies of the Software, and to permit persons to whom the Software is
+-//  furnished to do so, subject to the following conditions:
+-//
+-//  The above copyright notice and this permission notice shall be included in
+-//  all copies or substantial portions of the Software.
+-//
+-//  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+-//  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+-//  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+-//  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+-//  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+-//  FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+-//  IN THE SOFTWARE.
+-
+ import Foundation
+ 
++// PORTABILITY (Linux): the upstream implementation built a Decimal by filling
++// in its private storage (`_exponent`/`_length`/`_mantissa`). Those members are
++// public on Apple's Foundation but `internal` in swift-foundation on Linux, so
++// the original does not compile here. Both initialisers only ever produced an
++// exponent-0 Decimal holding the integer verbatim, which is exactly what
++// decimal-from-text yields — so route through the type's own description.
+ public extension Decimal {
+-  
++
+   init(_ source: IntHuge) {
+-    let magnitude =  source.magnitude
+-    let mantissa: (UInt16, UInt16, UInt16, UInt16, UInt16, UInt16, UInt16, UInt16)
+-    let significantBitCount = magnitude.bitWidth - magnitude.leadingZeroBitCount
+-    let length = (significantBitCount + (UInt16.bitWidth - 1)) / UInt16.bitWidth
+-    mantissa.0 = UInt16(truncatingIfNeeded: magnitude >> (0 * 16))
+-    mantissa.1 = UInt16(truncatingIfNeeded: magnitude >> (1 * 16))
+-    mantissa.2 = UInt16(truncatingIfNeeded: magnitude >> (2 * 16))
+-    mantissa.3 = UInt16(truncatingIfNeeded: magnitude >> (3 * 16))
+-    mantissa.4 = UInt16(truncatingIfNeeded: magnitude >> (4 * 16))
+-    mantissa.5 = UInt16(truncatingIfNeeded: magnitude >> (5 * 16))
+-    mantissa.6 = UInt16(truncatingIfNeeded: magnitude >> (6 * 16))
+-    mantissa.7 = UInt16(truncatingIfNeeded: magnitude >> (7 * 16))
+-    self = .init(
+-      _exponent: 0,
+-      _length: UInt32(length),
+-      _isNegative: source.signum() < 0 ? 1 : 0,
+-      _isCompact: 0,
+-      _reserved: 0,
+-      _mantissa: mantissa
+-    )
++    self = Decimal(string: source.description) ?? .zero
+   }
+-  
++
+   init(_ source: UIntHuge) {
+-    let mantissa: (UInt16, UInt16, UInt16, UInt16, UInt16, UInt16, UInt16, UInt16)
+-    let significantBitCount = source.bitWidth - source.leadingZeroBitCount
+-    let length = (significantBitCount + (UInt16.bitWidth - 1)) / UInt16.bitWidth
+-    mantissa.0 = UInt16(truncatingIfNeeded: source >> (0 * 16))
+-    mantissa.1 = UInt16(truncatingIfNeeded: source >> (1 * 16))
+-    mantissa.2 = UInt16(truncatingIfNeeded: source >> (2 * 16))
+-    mantissa.3 = UInt16(truncatingIfNeeded: source >> (3 * 16))
+-    mantissa.4 = UInt16(truncatingIfNeeded: source >> (4 * 16))
+-    mantissa.5 = UInt16(truncatingIfNeeded: source >> (5 * 16))
+-    mantissa.6 = UInt16(truncatingIfNeeded: source >> (6 * 16))
+-    mantissa.7 = UInt16(truncatingIfNeeded: source >> (7 * 16))
+-    self = .init(
+-      _exponent: 0,
+-      _length: UInt32(length),
+-      _isNegative: 0,
+-      _isCompact: 0,
+-      _reserved: 0,
+-      _mantissa: mantissa
+-    )
++    self = Decimal(string: source.description) ?? .zero
+   }
+ }
+diff -ruN _a/Sources/DuckDB/Internal/CTypeUtilities.swift _b/Sources/DuckDB/Internal/CTypeUtilities.swift
+--- a/Sources/DuckDB/Internal/CTypeUtilities.swift	2026-08-26 14:13:09.452960405 +0200
++++ b/Sources/DuckDB/Internal/CTypeUtilities.swift	2026-08-26 14:13:09.586925732 +0200
+@@ -273,15 +273,26 @@
+ }
+ 
+ fileprivate extension Decimal {
+-  
++
++  // PORTABILITY (Linux): `_mantissa`/`_length` are internal in
++  // swift-foundation, so the significand is recovered arithmetically instead.
++  // Contract is unchanged: returns the unsigned integer M for which
++  // `value == +/- M * 10^exponent`.
+   var hugeMantissa: UIntHuge {
+-    let components = [
+-      _mantissa.0, _mantissa.1, _mantissa.2, _mantissa.3,
+-      _mantissa.4, _mantissa.5, _mantissa.6, _mantissa.7
+-    ]
++    var scaled = self
++    if scaled.isSignMinus { scaled.negate() }
++    let exp = exponent
++    if exp < 0 {
++      for _ in 0 ..< (-exp) { scaled *= 10 }
++    } else if exp > 0 {
++      for _ in 0 ..< exp { scaled /= 10 }
++    }
++    let text = scaled.description
++    let integerText = text.split(separator: ".").first.map(String.init) ?? "0"
+     var mantissa = UIntHuge(0)
+-    for i in 0..<Int(_length) {
+-      mantissa += UIntHuge(components[i]) << (i * 16)
++    for character in integerText {
++      guard let digit = character.wholeNumberValue, (0...9).contains(digit) else { continue }
++      mantissa = mantissa * UIntHuge(10) + UIntHuge(UInt64(digit))
+     }
+     return mantissa
+   }

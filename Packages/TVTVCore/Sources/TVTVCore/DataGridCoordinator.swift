@@ -1,8 +1,10 @@
+#if canImport(AppKit)
 import AppKit
+import SwiftUI
+#endif
 import DuckDB
 import Foundation
 import Observation
-import SwiftUI
 
 /// Minimal description of a grid column: its display name, its stable SOURCE
 /// index (identity in `ColumnLayout`'s width/`setWidth` space), and its SQL
@@ -368,7 +370,9 @@ public final class DataGridCoordinator {
     /// The currently-shown quick-filter popover, if any. Held so a
     /// second filter request replaces rather than leaks the previous one;
     /// `NSPopover` itself also auto-closes (`.transient`) on an outside click.
+    #if canImport(AppKit)
     private var activeFilterPopover: NSPopover?
+    #endif
 
     // MARK: Init
 
@@ -692,6 +696,7 @@ public final class DataGridCoordinator {
     /// once it resolves. The synchronous `fetchDistinctValues(forColumn:)`
     /// stays as a public API (and is what `FilterTests` exercises directly)
     /// but is no longer what the popover's OPEN path calls.
+    #if canImport(AppKit)
     private func presentFilterPopover(displayIndex: Int, anchorFrame: NSRect) {
         guard let header = headerView else { return }
         let source = header.columnLayout.sourceIndex(displayIndex: displayIndex)
@@ -739,6 +744,13 @@ public final class DataGridCoordinator {
             loader?.values = values
         }
     }
+
+    #else
+    /// Linux: the GTK4 port supplies a GtkPopover here. Everything this
+    /// method delegates to (`setExcluded`, `fetchDistinctValuesAsync`,
+    /// `DistinctValuesLoader`) is already platform-independent.
+    private func presentFilterPopover(displayIndex: Int, anchorFrame: NSRect) {}
+    #endif
 
     // MARK: Sort
 
