@@ -154,6 +154,7 @@ tvtv-gtk <file> --search note_42  # seed the search box
 tvtv-gtk <file> --exclude 'note:note_1,(null)'   # apply a quick filter
 tvtv-gtk <file> --move 3:0        # reorder a column
 tvtv-gtk <file> --edit 5:1=new --undo --save-to out.parquet   # edit path
+tvtv-gtk <file> --sql "SELECT ..."   # run a query at startup
 tvtv-gtk <file> --snapshot o.png  # render offscreen to PNG and exit
 tvtv-gtk <file> --headless        # scripted scroll/sort/search check, then exit
 ```
@@ -176,7 +177,9 @@ Shift+Return step through matches, scrolling each into view — and the
 quick-filter popover on secondary-click of a header (a checklist of distinct
 values plus `(null)`; unchecked means excluded, and filtered columns get a ▾
 marker), drag-to-reorder columns, a click-to-jump minimap, and **cell editing**
-— double-click a cell to edit, Ctrl+Z to undo, Ctrl+S to write back.
+— double-click a cell to edit, Ctrl+Z to undo, Ctrl+S to write back,
+Ctrl+Shift+S for Save As — and a **SQL box** that runs a query over the file as
+`data` (Return to run, empty to return to the file's own view).
 Highlighting mirrors `RowContentView`: the focused match wins over other
 matches in the row.
 
@@ -231,11 +234,17 @@ display at all, `gtk_init` fails, so CI needs Xvfb or a compositor.
 
 ## Remaining work
 
-- **Save As** — Ctrl+S overwrites the opened file (parquet/csv/tsv only, as on
-  macOS). There is no save-panel equivalent yet, and no confirmation prompt.
-- **The SQL editor** — `runQuery` is ported; there is no editor UI.
+- **Ctrl+S overwrites the opened file with no confirmation**, matching ⌘S on
+  macOS. Ctrl+Shift+S (Save As) is the non-destructive path. The Save As dialog
+  itself has NOT been exercised interactively — only the write beneath it, via
+  `--save-to`.
+- **SQL autocomplete** — `Completion` is ported and tested, but the SQL box is a
+  plain entry with no completion popup.
 - **Attach a second file as a table** — `DataSource.attach` lives in the app
   layer and is not ported.
+- **Query errors are vague.** duckdb-swift reports most failures as
+  `connectionQueryError(reason: nil)` with no detail, so the message echoes the
+  offending SQL because that is the only useful context available.
 - **Vortex** (`.vtx`) — see above; the crate builds, the linking does not yet.
 - **Sorting very large files is slow, and this is not Linux-specific.**
   `RowStore` pages with `SELECT … ORDER BY … LIMIT n OFFSET m`, so *every page

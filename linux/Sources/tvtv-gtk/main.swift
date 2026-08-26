@@ -41,6 +41,9 @@ final class App {
     var editEntry: UnsafeMutablePointer<GtkWidget>?
     var editingCell: (row: Int, displayColumn: Int)?
     var fileURL: URL?
+    var sqlEntry: UnsafeMutablePointer<GtkWidget>?
+    var sourceView: String = "data"
+    var sourceColumns: [ColumnInfo] = []
     var drawnRows = 0
     var searchEntry: UnsafeMutablePointer<GtkWidget>?
     var statusLabel: UnsafeMutablePointer<GtkWidget>?
@@ -503,6 +506,11 @@ let onKey: @convention(c) (OpaquePointer?, guint, guint,
             app.redraw()
             return 1
         }
+        let shift = (state.rawValue & GDK_SHIFT_MASK.rawValue) != 0
+        if ctrl, shift, keyval == UInt32(GDK_KEY_s) || keyval == UInt32(GDK_KEY_S) {
+            presentSaveAs()
+            return 1
+        }
         if ctrl, keyval == UInt32(GDK_KEY_s) {
             guard app.coordinator.isEditing, let url = app.fileURL else { return 1 }
             if let problem = app.writeEdits(toPath: url.path) {
@@ -672,6 +680,83 @@ let onSecondary: @convention(c) (OpaquePointer?, Int32, Double, Double,
     }
 }
 
+/// Save As completion: pull the chosen path off the GAsyncResult and write.
+/// Runs the SQL box's contents through the coordinator, which republishes the
+/// grid against `query_result`. An empty box returns to the file's own view.
+let onRunQuery: @convention(c) (OpaquePointer?, gpointer?) -> Void = { entry, _ in
+    MainActor.assumeIsolated {
+        guard let app, let entry else { return }
+        let sql = String(cString: gtk_editable_get_text(entry))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if sql.isEmpty {
+            app.coordinator.switchTo(view: app.sourceView, columns: app.sourceColumns)
+            app.attachHooks()
+            app.firstRow = 0
+            app.updateStatus()
+            app.updateTitle()
+            app.redraw()
+            return
+        }
+        Task { @MainActor in
+            do {
+                try await app.coordinator.runQuery(sql)
+                app.attachHooks()
+                app.firstRow = 0
+                gtk_adjustment_set_value(app.vadj, 0)
+                if let area = app.area {
+                    app.syncAdjustments(height: Double(gtk_widget_get_height(area)))
+                }
+                gtk_label_set_text(OpaquePointer(app.statusLabel!),
+                                   "\(app.coordinator.totalRowCount) rows")
+                app.updateTitle()
+                app.redraw()
+            } catch {
+                // duckdb-swift surfaces most failures as
+                // `connectionQueryError(reason: nil)` with no detail, so echo
+                // the query back -- that is the only useful context available.
+                let message = (error as? LocalizedError)?.errorDescription ?? "\(error)"
+                gtk_label_set_text(OpaquePointer(app.statusLabel!), "query failed")
+                FileHandle.standardError.write(
+                    Data("tvtv-gtk: query failed: \(message)\n  \(sql)\n".utf8))
+            }
+        }
+    }
+}
+
+let onSaveAsReady: @convention(c) (UnsafeMutablePointer<_GObject>?, OpaquePointer?,
+                                   UnsafeMutableRawPointer?) -> Void = { source, result, _ in
+    MainActor.assumeIsolated {
+        guard let app, let source else { return }
+        let dialog = OpaquePointer(source)
+        var error: UnsafeMutablePointer<GError>? = nil
+        guard let file = gtk_file_dialog_save_finish(dialog, result, &error) else {
+            // Cancelled is reported as an error too; nothing to do either way.
+            if let error { g_error_free(error) }
+            return
+        }
+        defer { g_object_unref(UnsafeMutableRawPointer(file)) }
+        guard let raw = g_file_get_path(file) else { return }
+        let path = String(cString: raw)
+        g_free(raw)
+        if let problem = app.writeEdits(toPath: path) {
+            FileHandle.standardError.write(Data("tvtv-gtk: \(problem)\n".utf8))
+        } else {
+            print("saved \(path)")
+            app.fileURL = URL(fileURLWithPath: path)
+            app.updateTitle()
+        }
+    }
+}
+
+@MainActor
+func presentSaveAs() {
+    guard let app, let window = app.window, app.coordinator.isEditing else { return }
+    let dialog = gtk_file_dialog_new()
+    let base = app.fileURL?.deletingPathExtension().lastPathComponent ?? "export"
+    gtk_file_dialog_set_initial_name(dialog, "\(base)-edited.parquet")
+    gtk_file_dialog_save(dialog, gtkCast(window, to: GtkWindow.self), nil, onSaveAsReady, nil)
+}
+
 let onEditCommit: @convention(c) (OpaquePointer?, gpointer?) -> Void = { entry, _ in
     MainActor.assumeIsolated {
         guard let app, let entry, let cell = app.editingCell else { return }
@@ -802,6 +887,11 @@ let editArg: (row: Int, column: Int, value: String)? = {
 }()
 let saveToArg: String? = {
     guard let i = arguments.firstIndex(of: "--save-to"), i + 1 < arguments.count else { return nil }
+    return arguments[i + 1]
+}()
+// --sql "<query>" runs a query at startup (tests/screenshots).
+let sqlArg: String? = {
+    guard let i = arguments.firstIndex(of: "--sql"), i + 1 < arguments.count else { return nil }
     return arguments[i + 1]
 }()
 // --search <term> seeds the search box at startup (tests/screenshots).
@@ -939,6 +1029,14 @@ MainActor.assumeIsolated {
     app.statusLabel = status
     gtk_widget_set_size_request(gtkWidget(status), 170, -1)
 
+    let sql = gtk_entry_new()
+    app.sqlEntry = sql
+    gtk_entry_set_placeholder_text(gtkCast(sql, to: GtkEntry.self),
+                                   "SQL over `data` \u{2014} Return to run, empty to reset")
+    gtk_widget_set_hexpand(gtkWidget(sql), 1)
+    connect(UnsafeMutableRawPointer(gtkWidget(sql)), "activate",
+            unsafeBitCast(onRunQuery, to: GCallback.self))
+
     let toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6)
     gtk_widget_set_margin_top(gtkWidget(toolbar), 6)
     gtk_widget_set_margin_bottom(gtkWidget(toolbar), 6)
@@ -955,10 +1053,18 @@ MainActor.assumeIsolated {
     gtk_widget_set_hexpand(gtkWidget(grid), 1)
     gtk_widget_set_vexpand(gtkWidget(grid), 1)
     let outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0)
+    let sqlRow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6)
+    gtk_widget_set_margin_start(gtkWidget(sqlRow), 6)
+    gtk_widget_set_margin_end(gtkWidget(sqlRow), 6)
+    gtk_widget_set_margin_bottom(gtkWidget(sqlRow), 6)
+    gtk_box_append(gtkCast(sqlRow, to: GtkBox.self), gtkWidget(sql))
     gtk_box_append(gtkCast(outer, to: GtkBox.self), gtkWidget(toolbar))
+    gtk_box_append(gtkCast(outer, to: GtkBox.self), gtkWidget(sqlRow))
     gtk_box_append(gtkCast(outer, to: GtkBox.self), gtkWidget(grid))
     gtk_window_set_child(gtkCast(window, to: GtkWindow.self), gtkWidget(outer))
     app.fileURL = filePath.map { URL(fileURLWithPath: $0) }
+    app.sourceView = "data"
+    app.sourceColumns = columnInfos
     if let editArg {
         if app.coordinator.beginEditing() {
             app.attachHooks()
@@ -989,6 +1095,10 @@ MainActor.assumeIsolated {
         } else {
             print("saved to \(saveToArg)  dirty=\(app.coordinator.isDirty)")
         }
+    }
+    if let sqlArg {
+        gtk_editable_set_text(OpaquePointer(gtkWidget(sql)), sqlArg)
+        onRunQuery(OpaquePointer(gtkWidget(sql)), nil)
     }
     if let moveArg, var columns = app.layout {
         columns.moveColumn(from: moveArg.from, to: moveArg.to)
