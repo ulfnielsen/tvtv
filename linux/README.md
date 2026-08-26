@@ -15,8 +15,44 @@ and is the actual porting work; see *Remaining work*.
 linux/scripts/bootstrap.sh          # fetch + patch duckdb-swift, generate tests
 cd linux
 swift test                          # 143 tests
-swift run -c release tvtv-linux-demo
+swift build -c release              # builds tvtv-linux
 ```
+
+`tvtv-linux` is a command-line front end over the ported core. It is **not**
+the Linux GUI — it exists so the engine can be pointed at real files while the
+GTK4 view layer is still being built.
+
+```sh
+tvtv-linux <file> [--rows N] [--sql "SELECT ..."]   # parquet / csv / tsv / duckdb
+tvtv-linux --gen out.parquet --rows 200000          # write a fixture
+tvtv-linux --bench --rows 5000000                   # synthetic paging benchmark
+```
+
+```
+$ tvtv-linux data/bench/smoke.parquet --rows 4
+smoke.parquet  —  200000 rows, 4 columns, 2.8 MB
+
+  column  type
+  ------  -------
+  id      BIGINT
+  label   VARCHAR
+  note    VARCHAR
+  score   DECIMAL
+
+  id  label  note    score
+  --  -----  ------  -----
+  0   row_0  NULL    0.0
+  1   row_1  note_1  1.5
+  2   row_2  note_2  3.0
+  3   row_3  note_3  4.5
+
+  showing 4 of 200000 rows  (page loaded in 176.7 ms)
+```
+
+Rows come from the real `RowStore`, not a bespoke query — so this exercises the
+same paging path the grid will use. `--sql` runs against the file as `data`;
+statements that return no rows (`COPY`, `ATTACH`, `CREATE`) are executed
+directly.
 
 Requires a Swift 6 toolchain (developed against 6.3.3). If you do not have one:
 
@@ -25,7 +61,7 @@ curl -fsSL -O https://download.swift.org/swiftly/linux/swiftly-x86_64.tar.gz
 tar -xzf swiftly-x86_64.tar.gz && ./swiftly init && swiftly install --use latest
 ```
 
-`tvtv-linux-demo` writes a 5M-row parquet file and drives it through the real
+`--bench` writes a 5M-row parquet file and drives it through the real
 `RowStore`, as an end-to-end check that the engine works on this platform:
 
 ```

@@ -14,7 +14,7 @@ let package = Package(
     name: "TVTVCoreLinux",
     products: [
         .library(name: "TVTVCore", targets: ["TVTVCore"]),
-        .executable(name: "tvtv-linux-demo", targets: ["tvtv-linux-demo"]),
+        .executable(name: "tvtv-linux", targets: ["tvtv-linux"]),
     ],
     dependencies: [
         .package(path: ".build-deps/duckdb-swift-linux")
@@ -39,7 +39,7 @@ let package = Package(
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .executableTarget(
-            name: "tvtv-linux-demo",
+            name: "tvtv-linux",
             dependencies: ["TVTVCore", .product(name: "DuckDB", package: "duckdb-swift-linux")],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),

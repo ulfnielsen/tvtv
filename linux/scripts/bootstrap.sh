@@ -39,4 +39,4 @@ python3 "$LINUX/scripts/adapt-tests.py"
 echo
 echo "Bootstrap complete. Next:"
 echo "    cd linux && swift test                       # 143 tests"
-echo "    cd linux && swift run -c release tvtv-linux-demo"
+echo "    cd linux && swift build -c release          # builds tvtv-linux"
