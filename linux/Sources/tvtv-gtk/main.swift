@@ -677,6 +677,27 @@ let onKey: @convention(c) (OpaquePointer?, guint, guint,
             return 1
         }
         let shift = (state.rawValue & GDK_SHIFT_MASK.rawValue) != 0
+        // Ctrl+D: dump live scroll geometry, for reporting a scrolling problem
+        // from a real window rather than a scripted one.
+        if ctrl, keyval == UInt32(GDK_KEY_d) {
+            let value = gtk_adjustment_get_value(app.vadj)
+            let upper = gtk_adjustment_get_upper(app.vadj)
+            let page = gtk_adjustment_get_page_size(app.vadj)
+            let hUpper = gtk_adjustment_get_upper(app.hadj)
+            let hPage = gtk_adjustment_get_page_size(app.hadj)
+            let hValue = gtk_adjustment_get_value(app.hadj)
+            print("""
+            viewport      \(Int(app.viewportWidth))x\(Int(app.viewportHeight))
+            visible rows  \(app.visibleRowCount(height: app.viewportHeight))  (pitch \(rowPitch))
+            vadj          value=\(Int(value)) upper=\(Int(upper)) page=\(Int(page)) \
+            max=\(Int(max(0, upper - page)))
+            hadj          value=\(Int(hValue)) upper=\(Int(hUpper)) page=\(Int(hPage))
+            firstRow      \(app.firstRow)   drawn=\(app.drawnRows)   total=\(store.totalRowCount)
+            scrollX       \(Int(app.scrollX))  contentWidth=\(Int(app.layout?.totalContentWidth ?? 0))
+            """)
+            fflush(stdout)
+            return 1
+        }
         if ctrl, keyval == UInt32(GDK_KEY_e) {
             guard let window = app.window else { return 1 }
             let dialog = gtk_file_dialog_new()
@@ -1362,7 +1383,22 @@ func asController(_ handle: OpaquePointer?) -> OpaquePointer { handle! }
 
 let arguments = Array(CommandLine.arguments.dropFirst())
 let headless = arguments.contains("--headless")
-let filePath = arguments.first { !$0.hasPrefix("--") }
+/// Flags that consume the NEXT argument. Without this, a flag's VALUE (say
+/// the `1900x1230` of `--size`) is mistaken for the file path.
+let valueFlags: Set<String> = [
+    "--size", "--sort", "--search", "--exclude", "--move", "--sql", "--snapshot",
+    "--edit", "--save-to", "--attach", "--export-csv", "--complete",
+]
+let filePath: String? = {
+    var index = 0
+    while index < arguments.count {
+        let argument = arguments[index]
+        if valueFlags.contains(argument) { index += 2; continue }
+        if argument.hasPrefix("--") { index += 1; continue }
+        return argument
+    }
+    return nil
+}()
 // --sort <col>[:desc] applies a sort at startup (handy for tests/screenshots).
 let sortArg: (index: Int, descending: Bool)? = {
     guard let i = arguments.firstIndex(of: "--sort"), i + 1 < arguments.count else { return nil }
@@ -1429,6 +1465,14 @@ let attachArg: String? = {
 let exportArg: String? = {
     guard let i = arguments.firstIndex(of: "--export-csv"), i + 1 < arguments.count else { return nil }
     return arguments[i + 1]
+}()
+// --size WxH sets the window size, so scroll geometry can be checked at more
+// than the default.
+let sizeArg: (width: Int32, height: Int32)? = {
+    guard let i = arguments.firstIndex(of: "--size"), i + 1 < arguments.count else { return nil }
+    let parts = arguments[i + 1].lowercased().split(separator: "x")
+    guard parts.count == 2, let w = Int32(parts[0]), let h = Int32(parts[1]) else { return nil }
+    return (w, h)
 }()
 // --diag prints scroll geometry after the viewport is real, then exits.
 let wantsDiag = arguments.contains("--diag")
@@ -1531,7 +1575,8 @@ MainActor.assumeIsolated {
     app.window = window
     gtk_window_set_title(gtkCast(window, to: GtkWindow.self),
                          "TVTV \u{2014} \(coordinator.totalRowCount) rows")
-    gtk_window_set_default_size(gtkCast(window, to: GtkWindow.self), 940, 560)
+    gtk_window_set_default_size(gtkCast(window, to: GtkWindow.self),
+                                sizeArg?.width ?? 940, sizeArg?.height ?? 560)
 
     let area = gtk_drawing_area_new()
     app.area = area
