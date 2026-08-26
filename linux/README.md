@@ -217,18 +217,23 @@ Ctrl+S is `COPY (SELECT * FROM data_edit) TO '<path>'`, matching `AppModel.save`
 A value that will not cast to the column's type is rejected and leaves the cell
 unchanged — `applyEdit` returns false and the dirty flag stays put.
 
-### Wayland vs X11 when capturing
+### Screenshotting on Wayland (tooling note — not a run requirement)
 
-GTK picks its backend at runtime. On a Wayland session (`WAYLAND_DISPLAY` set)
-the window is a Wayland surface, so X tools — `xwininfo`, `xwd` — cannot see it
-and will report no window even though the app is running fine. Force the X11
-backend when you need to grab it:
+**Run `tvtv-gtk` with no environment overrides.** GTK picks its backend at
+runtime and uses Wayland natively on a Wayland session, which is what you want.
 
-```sh
-env -u WAYLAND_DISPLAY GDK_BACKEND=x11 DISPLAY=:1 tvtv-gtk file.parquet
-```
+The caveat is only about *capturing* the window. A Wayland surface is invisible
+to X11 tools, so `xwininfo` / `xwd` report no window even while the app is
+running perfectly — verified:
 
-`--snapshot` renders offscreen and does not care either way.
+| run | visible to `xwininfo` |
+| --- | --- |
+| `WAYLAND_DISPLAY` set (normal) | no — it is a Wayland surface |
+| `env -u WAYLAND_DISPLAY GDK_BACKEND=x11` | yes — XWayland |
+
+So a screen grab needs the app pushed onto XWayland first. Prefer `--snapshot`,
+which renders through the same draw routine into a Cairo image surface with no
+display server involved at all.
 
 ### Running GTK alongside Swift concurrency
 
