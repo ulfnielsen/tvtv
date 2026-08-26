@@ -36,6 +36,10 @@ final class App {
     var pressedColumn: Int?
     var didDragColumn = false
     var minimapFrame: CGRect = .zero
+    // Live viewport size, from the drawing area's "resize" signal. The
+    // adjustments are meaningless until these are real.
+    var viewportWidth: Double = 0
+    var viewportHeight: Double = 0
     // Inline cell editor
     var editPopover: UnsafeMutablePointer<GtkWidget>?
     var editEntry: UnsafeMutablePointer<GtkWidget>?
@@ -179,13 +183,24 @@ final class App {
     }
 
     /// Re-syncs the scrollbars after the row count changes (sort/filter).
-    func syncAdjustments(height: Double) {
-        guard let store, let layout else { return }
-        let page = Double(visibleRowCount(height: height))
+    /// Both adjustments describe the CURRENT viewport. page_size is what sizes
+    /// the scrollbar thumb and caps its travel (GTK clamps value to
+    /// upper - page_size), so a stale page_size lets the user scroll past the
+    /// end vertically and past the content horizontally.
+    func syncAdjustments() {
+        guard let store, let layout, viewportHeight > 0 else { return }
+        let rows = Double(visibleRowCount(height: viewportHeight))
         gtk_adjustment_set_upper(vadj, Double(store.totalRowCount))
-        gtk_adjustment_set_page_size(vadj, page)
-        gtk_adjustment_set_page_increment(vadj, page)
+        gtk_adjustment_set_page_size(vadj, rows)
+        gtk_adjustment_set_page_increment(vadj, max(1, rows - 1))
+        gtk_adjustment_set_step_increment(vadj, 1)
+
         gtk_adjustment_set_upper(hadj, Double(layout.totalContentWidth))
+        gtk_adjustment_set_page_size(hadj, viewportWidth)
+        gtk_adjustment_set_page_increment(hadj, max(1, viewportWidth - 20))
+        gtk_adjustment_set_step_increment(hadj, 20)
+
+        clampFirstRow(height: viewportHeight)
     }
 }
 
@@ -441,7 +456,7 @@ let onReleased: @convention(c) (OpaquePointer?, Int32,
         app.firstRow = 0
         gtk_adjustment_set_value(app.vadj, 0)
         if let area = app.area {
-            app.syncAdjustments(height: Double(gtk_widget_get_height(area)))
+            app.syncAdjustments()
         }
         app.redraw()
     }
@@ -456,7 +471,7 @@ func applyLayout(_ columns: ColumnLayout) {
     app.coordinator.headerView?.onColumnsReordered?(Array(0..<columns.columnCount))
     app.coordinator.gridView?.columnLayout = columns
     if let area = app.area {
-        app.syncAdjustments(height: Double(gtk_widget_get_height(area)))
+        app.syncAdjustments()
     }
     app.redraw()
 }
@@ -607,7 +622,7 @@ let onFilterApply: @convention(c) (OpaquePointer?, gpointer?) -> Void = { _, _ i
         app.attachHooks()          // setExcluded rebuilds the store
         app.firstRow = 0
         if let area = app.area {
-            app.syncAdjustments(height: Double(gtk_widget_get_height(area)))
+            app.syncAdjustments()
         }
         gtk_adjustment_set_value(app.vadj, 0)
         if let popover = app.filterPopover {
@@ -922,7 +937,7 @@ let onRunQuery: @convention(c) (OpaquePointer?, gpointer?) -> Void = { entry, _ 
                 app.firstRow = 0
                 gtk_adjustment_set_value(app.vadj, 0)
                 if let area = app.area {
-                    app.syncAdjustments(height: Double(gtk_widget_get_height(area)))
+                    app.syncAdjustments()
                 }
                 gtk_label_set_text(OpaquePointer(app.statusLabel!),
                                    "\(app.coordinator.totalRowCount) rows")
@@ -1024,6 +1039,19 @@ func beginCellEdit(row: Int, displayColumn: Int, at point: CGPoint) {
     app.editEntry = entry
     app.editingCell = (row, displayColumn)
     gtk_popover_popup(gtkCast(popover, to: GtkPopover.self))
+}
+
+/// The drawing area's actual size. Until this fires the adjustments are built
+/// from placeholder page sizes, which is what made the scrollbar overshoot.
+let onAreaResize: @convention(c) (UnsafeMutablePointer<GtkDrawingArea>?, Int32, Int32,
+                                  gpointer?) -> Void = { _, width, height, _ in
+    MainActor.assumeIsolated {
+        guard let app else { return }
+        app.viewportWidth = Double(width)
+        app.viewportHeight = Double(height)
+        app.syncAdjustments()
+        app.redraw()
+    }
 }
 
 let onVValue: @convention(c) (UnsafeMutablePointer<GtkAdjustment>?, gpointer?) -> Void = { adj, _ in
@@ -1128,6 +1156,8 @@ let exportArg: String? = {
     guard let i = arguments.firstIndex(of: "--export-csv"), i + 1 < arguments.count else { return nil }
     return arguments[i + 1]
 }()
+// --diag prints scroll geometry after the viewport is real, then exits.
+let wantsDiag = arguments.contains("--diag")
 // --search <term> seeds the search box at startup (tests/screenshots).
 let searchArg: String? = {
     guard let i = arguments.firstIndex(of: "--search"), i + 1 < arguments.count else { return nil }
@@ -1232,6 +1262,8 @@ MainActor.assumeIsolated {
     let area = gtk_drawing_area_new()
     app.area = area
     gtk_drawing_area_set_draw_func(gtkCast(area, to: GtkDrawingArea.self), drawFunc, nil, nil)
+    connect(UnsafeMutableRawPointer(gtkWidget(area)), "resize",
+            unsafeBitCast(onAreaResize, to: GCallback.self))
     gtk_widget_set_hexpand(gtkWidget(area), 1)
     gtk_widget_set_vexpand(gtkWidget(area), 1)
     gtk_widget_set_focusable(gtkWidget(area), 1)
@@ -1454,6 +1486,39 @@ if exportArg != nil {
     g_timeout_add(70, run, nil)
 }
 
+if wantsDiag {
+    let probe: @convention(c) (gpointer?) -> gboolean = { _ in
+        MainActor.assumeIsolated {
+            guard let app, app.viewportHeight > 0, let store = app.store else { return 1 }
+            let report: (String) -> Void = { label in
+                let value = gtk_adjustment_get_value(app.vadj)
+                let upper = gtk_adjustment_get_upper(app.vadj)
+                let page = gtk_adjustment_get_page_size(app.vadj)
+                // Recompute rather than trusting drawnRows, which is only
+                // refreshed by an actual draw.
+                let span = app.visibleRowCount(height: app.viewportHeight) + 1
+                let lastDrawn = min(app.firstRow + span, store.totalRowCount) - 1
+                print("\(label): value=\(Int(value)) upper=\(Int(upper)) page=\(Int(page))"
+                      + "  firstRow=\(app.firstRow) drawn=\(app.drawnRows)"
+                      + " lastRow=\(lastDrawn) of \(store.totalRowCount - 1)")
+            }
+            print("viewport: \(Int(app.viewportWidth))x\(Int(app.viewportHeight))"
+                  + "  visibleRows=\(app.visibleRowCount(height: app.viewportHeight))")
+            report("top     ")
+            // Drag the scrollbar fully to the bottom, as a user would.
+            gtk_adjustment_set_value(app.vadj, gtk_adjustment_get_upper(app.vadj))
+            while g_main_context_iteration(nil, 0) != 0 {}
+            app.ensure(app.firstRow)
+            report("bottom  ")
+            let h = gtk_adjustment_get_upper(app.hadj)
+            print("hadj: upper=\(Int(h)) page=\(Int(gtk_adjustment_get_page_size(app.hadj)))"
+                  + "  contentWidth=\(Int(app.layout?.totalContentWidth ?? 0))")
+            exit(0)
+        }
+    }
+    g_timeout_add(120, probe, nil)
+}
+
 if snapshotPath != nil {
     let shoot: @convention(c) (gpointer?) -> gboolean = { _ in
         MainActor.assumeIsolated {
@@ -1528,7 +1593,7 @@ if headless {
 
             switch ticks {
             case 2:
-                app.syncAdjustments(height: h)
+                app.syncAdjustments()
                 app.scrollBy(rows: max(0, (app.store?.totalRowCount ?? 0) - 40), height: h)
                 print("scrolled to firstRow=\(app.firstRow), drew \(app.drawnRows) rows")
             case 4:
@@ -1536,7 +1601,7 @@ if headless {
                 app.coordinator.toggleSort(columnSourceIndex: 0)
                 app.attachHooks()
                 app.firstRow = 0
-                app.syncAdjustments(height: h)
+                app.syncAdjustments()
                 app.redraw()
             case 6...:
                 // The rebuilt store pages in asynchronously; wait for row 0.
