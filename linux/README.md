@@ -153,6 +153,7 @@ tvtv-gtk <file> --sort 3:desc     # apply a sort at startup
 tvtv-gtk <file> --search note_42  # seed the search box
 tvtv-gtk <file> --exclude 'note:note_1,(null)'   # apply a quick filter
 tvtv-gtk <file> --move 3:0        # reorder a column
+tvtv-gtk <file> --edit 5:1=new --undo --save-to out.parquet   # edit path
 tvtv-gtk <file> --snapshot o.png  # render offscreen to PNG and exit
 tvtv-gtk <file> --headless        # scripted scroll/sort/search check, then exit
 ```
@@ -174,8 +175,10 @@ resize a column, incremental search with a match counter — Return and
 Shift+Return step through matches, scrolling each into view — and the
 quick-filter popover on secondary-click of a header (a checklist of distinct
 values plus `(null)`; unchecked means excluded, and filtered columns get a ▾
-marker), drag-to-reorder columns, and a click-to-jump minimap. Highlighting
-mirrors `RowContentView`: the focused match wins over other matches in the row.
+marker), drag-to-reorder columns, a click-to-jump minimap, and **cell editing**
+— double-click a cell to edit, Ctrl+Z to undo, Ctrl+S to write back.
+Highlighting mirrors `RowContentView`: the focused match wins over other
+matches in the row.
 
 A header press becomes a **sort** on release, or a **reorder** if it travels
 past `GridTableHeaderView.dragThreshold` first — so a sloppy click still sorts.
@@ -186,6 +189,17 @@ Opens parquet, csv, tsv, duckdb and db, matching `FilePreview`'s dispatch.
 
 Like the macOS grid, search scans **loaded rows only** — never a SQL scan — so
 the count is "N matches in what has been paged in".
+
+### Editing
+
+The first edit calls `beginEditing()`, which does
+`CREATE OR REPLACE TABLE data_edit AS SELECT * FROM <view>` — it **materialises
+the whole view**, so on a very large file the first edit is expensive. After
+that each change is an `UPDATE … WHERE rowid`, so sort and filter do not matter.
+Ctrl+S is `COPY (SELECT * FROM data_edit) TO '<path>'`, matching `AppModel.save`.
+
+A value that will not cast to the column's type is rejected and leaves the cell
+unchanged — `applyEdit` returns false and the dirty flag stays put.
 
 ### Running GTK alongside Swift concurrency
 
@@ -217,10 +231,11 @@ display at all, `gtk_init` fails, so CI needs Xvfb or a compositor.
 
 ## Remaining work
 
-- **Cell editing** (`beginEditing` / `applyEdit` / `commitInlineEdit` /
-  `undoEdit`, plus save-back and Save As) is the main feature still unwired, and
-  the only one that writes to files.
+- **Save As** — Ctrl+S overwrites the opened file (parquet/csv/tsv only, as on
+  macOS). There is no save-panel equivalent yet, and no confirmation prompt.
 - **The SQL editor** — `runQuery` is ported; there is no editor UI.
+- **Attach a second file as a table** — `DataSource.attach` lives in the app
+  layer and is not ported.
 - **Vortex** (`.vtx`) — see above; the crate builds, the linking does not yet.
 - **Sorting very large files is slow, and this is not Linux-specific.**
   `RowStore` pages with `SELECT … ORDER BY … LIMIT n OFFSET m`, so *every page

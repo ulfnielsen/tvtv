@@ -36,6 +36,11 @@ final class App {
     var pressedColumn: Int?
     var didDragColumn = false
     var minimapFrame: CGRect = .zero
+    // Inline cell editor
+    var editPopover: UnsafeMutablePointer<GtkWidget>?
+    var editEntry: UnsafeMutablePointer<GtkWidget>?
+    var editingCell: (row: Int, displayColumn: Int)?
+    var fileURL: URL?
     var drawnRows = 0
     var searchEntry: UnsafeMutablePointer<GtkWidget>?
     var statusLabel: UnsafeMutablePointer<GtkWidget>?
@@ -44,7 +49,12 @@ final class App {
     var filterColumnName: String?
     var filterChecks: [(value: String, button: UnsafeMutablePointer<GtkWidget>?)] = []
 
-    init(coordinator: DataGridCoordinator) { self.coordinator = coordinator }
+    let connection: Connection
+
+    init(coordinator: DataGridCoordinator, connection: Connection) {
+        self.coordinator = coordinator
+        self.connection = connection
+    }
 
     var layout: ColumnLayout? { coordinator.headerView?.columnLayout }
     var names: [String] { coordinator.headerView?.columnNames ?? [] }
@@ -106,6 +116,44 @@ final class App {
         let maxFirst = max(0, store.totalRowCount - page)
         firstRow = min(max(0, row - page / 2), maxFirst)
         gtk_adjustment_set_value(vadj, Double(firstRow))
+    }
+
+    /// Title carries the dirty marker, as the macOS window does.
+    func updateTitle() {
+        guard let window else { return }
+        let name = fileURL?.lastPathComponent ?? "synthetic"
+        let rows = store?.totalRowCount ?? 0
+        let dirty = coordinator.isDirty ? " \u{2022} edited" : ""
+        gtk_window_set_title(gtkCast(window, to: GtkWindow.self),
+                             "TVTV \u{2014} \(name) \u{2014} \(rows) rows\(dirty)")
+    }
+
+    /// COPY the edit table over a path, mirroring AppModel.writeEdits.
+    func writeEdits(toPath path: String) -> String? {
+        guard let options = App.copyOptions(forExtension:
+                URL(fileURLWithPath: path).pathExtension.lowercased()) else {
+            return "saving to .\(URL(fileURLWithPath: path).pathExtension) isn't supported "
+                 + "(parquet, csv, tsv)"
+        }
+        let escaped = path.replacingOccurrences(of: "'", with: "''")
+        do {
+            try connection.execute(
+                "COPY (SELECT * FROM \"\(DataGridCoordinator.editView)\") TO '\(escaped)' \(options)")
+            coordinator.markSaved()
+            updateTitle()
+            return nil
+        } catch {
+            return "save failed: \(error)"
+        }
+    }
+
+    static func copyOptions(forExtension ext: String) -> String? {
+        switch ext {
+        case "parquet": return "(FORMAT PARQUET)"
+        case "csv": return "(FORMAT CSV, HEADER)"
+        case "tsv": return "(FORMAT CSV, HEADER, DELIMITER '\t')"
+        default: return nil
+        }
     }
 
     func updateStatus() {
@@ -334,7 +382,7 @@ func column(at x: Double) -> Int? {
 }
 
 let onPressed: @convention(c) (OpaquePointer?, Int32,
-                               Double, Double, gpointer?) -> Void = { gesture, _, x, y, _ in
+                               Double, Double, gpointer?) -> Void = { gesture, nPress, x, y, _ in
     MainActor.assumeIsolated {
         guard let app else { return }
         // Minimap click-to-jump takes precedence over anything beneath it.
@@ -351,7 +399,14 @@ let onPressed: @convention(c) (OpaquePointer?, Int32,
             app.redraw()
             return
         }
-        guard y < headerHeight else { return }
+        if y >= headerHeight {
+            // Body: a double-click starts editing that cell.
+            guard nPress >= 2, let display = column(at: x), let store = app.store else { return }
+            let row = app.firstRow + Int((y - headerHeight) / rowHeight)
+            guard row < store.totalRowCount else { return }
+            beginCellEdit(row: row, displayColumn: display, at: CGPoint(x: x, y: y))
+            return
+        }
         if let edge = columnEdge(at: x) {
             app.resizingColumn = edge
             app.resizeStartWidth = Double(app.layout?.displayWidths[edge] ?? 0)
@@ -436,11 +491,27 @@ let onScroll: @convention(c) (OpaquePointer?, Double, Double,
 }
 
 let onKey: @convention(c) (OpaquePointer?, guint, guint,
-                           GdkModifierType, gpointer?) -> gboolean = { _, keyval, _, _, _ in
+                           GdkModifierType, gpointer?) -> gboolean = { _, keyval, _, state, _ in
     MainActor.assumeIsolated {
         guard let app, let area = app.area, let store = app.store else { return 0 }
         let h = Double(gtk_widget_get_height(area))
         let page = app.visibleRowCount(height: h)
+        let ctrl = (state.rawValue & GDK_CONTROL_MASK.rawValue) != 0
+        if ctrl, keyval == UInt32(GDK_KEY_z) {
+            app.coordinator.undoEdit()
+            app.updateTitle()
+            app.redraw()
+            return 1
+        }
+        if ctrl, keyval == UInt32(GDK_KEY_s) {
+            guard app.coordinator.isEditing, let url = app.fileURL else { return 1 }
+            if let problem = app.writeEdits(toPath: url.path) {
+                FileHandle.standardError.write(Data("tvtv-gtk: \(problem)\n".utf8))
+            } else {
+                print("saved \(url.path)")
+            }
+            return 1
+        }
         switch keyval {
         case UInt32(GDK_KEY_Down):      app.scrollBy(rows: 1, height: h)
         case UInt32(GDK_KEY_Up):        app.scrollBy(rows: -1, height: h)
@@ -601,6 +672,57 @@ let onSecondary: @convention(c) (OpaquePointer?, Int32, Double, Double,
     }
 }
 
+let onEditCommit: @convention(c) (OpaquePointer?, gpointer?) -> Void = { entry, _ in
+    MainActor.assumeIsolated {
+        guard let app, let entry, let cell = app.editingCell else { return }
+        let text = String(cString: gtk_editable_get_text(entry))
+        app.coordinator.commitInlineEdit(row: cell.row, displayColumn: cell.displayColumn, text: text)
+        app.editingCell = nil
+        if let popover = app.editPopover {
+            gtk_popover_popdown(gtkCast(popover, to: GtkPopover.self))
+        }
+        app.updateTitle()
+        app.redraw()
+    }
+}
+
+/// Double-click a cell to edit it. The first edit materialises the editable
+/// table via beginEditing(); everything after that is UPDATE ... WHERE rowid.
+@MainActor
+func beginCellEdit(row: Int, displayColumn: Int, at point: CGPoint) {
+    guard let app, let area = app.area, let columns = app.layout else { return }
+    guard app.coordinator.isEditing || app.coordinator.beginEditing() else { return }
+    app.attachHooks()          // beginEditing switches view -> new GridTableView
+
+    let source = columns.sourceIndex(displayIndex: displayColumn)
+    let existing: String
+    if let cells = app.store?.row(at: row), source < cells.count,
+       case .text(let t) = cells[source] {
+        existing = t
+    } else {
+        existing = ""
+    }
+
+    if let old = app.editPopover {
+        gtk_widget_unparent(gtkWidget(old))
+        app.editPopover = nil
+    }
+    let entry = gtk_entry_new()
+    gtk_editable_set_text(OpaquePointer(gtkWidget(entry)), existing)
+    connect(UnsafeMutableRawPointer(gtkWidget(entry)), "activate",
+            unsafeBitCast(onEditCommit, to: GCallback.self))
+    let popover = gtk_popover_new()
+    gtk_popover_set_child(gtkCast(popover, to: GtkPopover.self), gtkWidget(entry))
+    gtk_widget_set_parent(gtkWidget(popover), gtkWidget(area))
+    var anchor = GdkRectangle(x: Int32(point.x), y: Int32(point.y),
+                              width: 1, height: Int32(rowHeight))
+    gtk_popover_set_pointing_to(gtkCast(popover, to: GtkPopover.self), &anchor)
+    app.editPopover = popover
+    app.editEntry = entry
+    app.editingCell = (row, displayColumn)
+    gtk_popover_popup(gtkCast(popover, to: GtkPopover.self))
+}
+
 let onVValue: @convention(c) (UnsafeMutablePointer<GtkAdjustment>?, gpointer?) -> Void = { adj, _ in
     MainActor.assumeIsolated {
         app?.firstRow = Int(gtk_adjustment_get_value(adj))
@@ -665,6 +787,22 @@ let moveArg: (from: Int, to: Int)? = {
     let parts = arguments[i + 1].split(separator: ":")
     guard parts.count == 2, let from = Int(parts[0]), let to = Int(parts[1]) else { return nil }
     return (from, to)
+}()
+// --edit <row>:<sourceCol>=<value> applies a cell edit at startup, and
+// --save-to <path> writes the edit table out. Together they make the edit path
+// scriptable; a double-click cannot be.
+let editArg: (row: Int, column: Int, value: String)? = {
+    guard let i = arguments.firstIndex(of: "--edit"), i + 1 < arguments.count else { return nil }
+    let spec = arguments[i + 1]
+    guard let eq = spec.firstIndex(of: "="), let colon = spec.firstIndex(of: ":"), colon < eq
+    else { return nil }
+    guard let row = Int(spec[spec.startIndex..<colon]),
+          let column = Int(spec[spec.index(after: colon)..<eq]) else { return nil }
+    return (row, column, String(spec[spec.index(after: eq)...]))
+}()
+let saveToArg: String? = {
+    guard let i = arguments.firstIndex(of: "--save-to"), i + 1 < arguments.count else { return nil }
+    return arguments[i + 1]
 }()
 // --search <term> seeds the search box at startup (tests/screenshots).
 let searchArg: String? = {
@@ -732,7 +870,7 @@ let columnInfos: [ColumnInfo] = (0..<Int(schema.columnCount)).map { index in
 MainActor.assumeIsolated {
     let coordinator = DataGridCoordinator(connection: conn)
     coordinator.switchTo(view: "data", columns: columnInfos)
-    app = App(coordinator: coordinator)
+    app = App(coordinator: coordinator, connection: conn)
     app.attachHooks()
     if let sortArg {
         coordinator.toggleSort(columnSourceIndex: sortArg.index)      // -> ASC
@@ -820,6 +958,38 @@ MainActor.assumeIsolated {
     gtk_box_append(gtkCast(outer, to: GtkBox.self), gtkWidget(toolbar))
     gtk_box_append(gtkCast(outer, to: GtkBox.self), gtkWidget(grid))
     gtk_window_set_child(gtkCast(window, to: GtkWindow.self), gtkWidget(outer))
+    app.fileURL = filePath.map { URL(fileURLWithPath: $0) }
+    if let editArg {
+        if app.coordinator.beginEditing() {
+            app.attachHooks()
+            // rowid lookup needs the page in memory
+            app.ensure(editArg.row)
+            var waited = 0
+            while app.store?.row(at: editArg.row) == nil && waited < 400 {
+                while g_main_context_iteration(nil, 0) != 0 {}
+                usleep(5000); waited += 1
+            }
+            let ok = app.coordinator.applyEdit(row: editArg.row,
+                                               sourceColumnIndex: editArg.column,
+                                               newValue: .text(editArg.value))
+            print("edit row \(editArg.row) col \(editArg.column) = "
+                  + "'\(editArg.value)': \(ok ? "applied" : "REJECTED")"
+                  + "  dirty=\(app.coordinator.isDirty)")
+        } else {
+            print("beginEditing() failed")
+        }
+    }
+    if arguments.contains("--undo") {
+        app.coordinator.undoEdit()
+        print("undo applied  dirty=\(app.coordinator.isDirty)")
+    }
+    if let saveToArg {
+        if let problem = app.writeEdits(toPath: saveToArg) {
+            print("save: \(problem)")
+        } else {
+            print("saved to \(saveToArg)  dirty=\(app.coordinator.isDirty)")
+        }
+    }
     if let moveArg, var columns = app.layout {
         columns.moveColumn(from: moveArg.from, to: moveArg.to)
         applyLayout(columns)
@@ -833,6 +1003,7 @@ MainActor.assumeIsolated {
         gtk_editable_set_text(OpaquePointer(gtkWidget(entry)), searchArg)
     }
     app.updateStatus()
+    app.updateTitle()
     let onClose: @convention(c) (OpaquePointer?, gpointer?) -> gboolean = { _, _ in exit(0) }
     connect(UnsafeMutableRawPointer(gtkWidget(window)), "close-request",
             unsafeBitCast(onClose, to: GCallback.self))
