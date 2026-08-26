@@ -36,7 +36,11 @@ public final class GridTableView {
         self.columnLayout = columnLayout
     }
 
-    public func reloadVisible() {}
+    /// Set by the front end; the coordinator calls `reloadVisible()` after a
+    /// page lands or matches are recomputed, which is a repaint request.
+    public var onReloadVisible: (() -> Void)?
+
+    public func reloadVisible() { onReloadVisible?() }
     public func scrollToColumn(_ displayIndex: Int) {}
     public func scrollToRow(_ row: Int) {}
 

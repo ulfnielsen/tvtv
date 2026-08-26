@@ -32,6 +32,8 @@ final class App {
     var resizingColumn: Int?
     var resizeStartWidth: Double = 0
     var drawnRows = 0
+    var searchEntry: UnsafeMutablePointer<GtkWidget>?
+    var statusLabel: UnsafeMutablePointer<GtkWidget>?
 
     init(coordinator: DataGridCoordinator) { self.coordinator = coordinator }
 
@@ -42,12 +44,23 @@ final class App {
         coordinator.headerView?.sortIndicator
     }
 
+    /// Non-blocking: request the page and draw what is already there. The
+    /// coordinator owns `onPageLoaded` -- overwriting it would break its own
+    /// applyPageLoaded/recomputeMatches path -- and repaints us via
+    /// `reloadVisible` when the page lands.
     func ensure(_ index: Int) {
         guard let store, store.row(at: index) == nil else { return }
-        let landed = DispatchSemaphore(value: 0)
-        store.onPageLoaded = { _ in landed.signal() }
         store.ensureLoaded(around: index)
-        _ = landed.wait(timeout: .now() + 10)
+    }
+
+    /// Re-attaches the repaint hook; the coordinator builds a NEW GridTableView
+    /// on every sort/filter, so this must run after each rebuild.
+    func attachHooks() {
+        coordinator.gridView?.onReloadVisible = { [weak self] in
+            guard let self else { return }
+            self.updateStatus()
+            self.redraw()
+        }
     }
 
     func visibleRowCount(height: Double) -> Int {
@@ -65,6 +78,31 @@ final class App {
 
     func redraw() { if let area { gtk_widget_queue_draw(area) } }
 
+    /// Scrolls so `row` sits inside the viewport, centring it when it is not.
+    func scrollTo(row: Int, height: Double) {
+        let page = visibleRowCount(height: height)
+        guard row < firstRow || row >= firstRow + page else { return }
+        guard let store else { return }
+        let maxFirst = max(0, store.totalRowCount - page)
+        firstRow = min(max(0, row - page / 2), maxFirst)
+        gtk_adjustment_set_value(vadj, Double(firstRow))
+    }
+
+    func updateStatus() {
+        guard let statusLabel else { return }
+        let text: String
+        if coordinator.searchTermLower.isEmpty {
+            text = ""
+        } else if coordinator.matchCount == 0 {
+            text = "no matches in loaded rows"
+        } else if let position = coordinator.currentMatchPosition {
+            text = "\(position) of \(coordinator.matchCount)"
+        } else {
+            text = "\(coordinator.matchCount) matches"
+        }
+        gtk_label_set_text(OpaquePointer(statusLabel), text)
+    }
+
     /// Re-syncs the scrollbars after the row count changes (sort/filter).
     func syncAdjustments(height: Double) {
         guard let store, let layout else { return }
@@ -77,7 +115,6 @@ final class App {
 }
 
 @MainActor var app: App!
-var mainLoop: OpaquePointer?
 var ticks = 0
 
 // MARK: - drawing helpers
@@ -131,11 +168,32 @@ let drawFunc: @convention(c) (UnsafeMutablePointer<GtkDrawingArea>?, OpaquePoint
                 cairo_fill(cr)
             }
             if let cells = app.store?.row(at: index) {
+                let term = app.coordinator.searchTermLower
+                let current = app.coordinator.currentMatch
                 for display in visibleColumns {
                     let source = columns.sourceIndex(displayIndex: display)
                     guard source < cells.count else { continue }
                     let cellX = Double(columns.xPosition(displayIndex: display)) + dx
                     let cellW = Double(columns.displayWidths[display])
+
+                    // Search highlight painted UNDER the text; the focused
+                    // match wins over "some other match in this row", exactly
+                    // as RowContentView does.
+                    if !term.isEmpty {
+                        var fill: (Double, Double, Double)?
+                        if current?.row == index && current?.col == source {
+                            fill = (1.0, 0.72, 0.30)
+                        } else if case .text(let t) = cells[source],
+                                  t.lowercased().contains(term) {
+                            fill = (1.0, 0.95, 0.60)
+                        }
+                        if let fill {
+                            setColor(cr, fill.0, fill.1, fill.2)
+                            cairo_rectangle(cr, cellX, y, cellW, rowHeight)
+                            cairo_fill(cr)
+                        }
+                    }
+
                     let value: String
                     switch cells[source] {
                     case .null:
@@ -230,6 +288,7 @@ let onPressed: @convention(c) (OpaquePointer?, Int32,
         guard let display = column(at: x), let columns = app.layout else { return }
         let source = columns.sourceIndex(displayIndex: display)
         app.coordinator.toggleSort(columnSourceIndex: source)
+        app.attachHooks()
         app.firstRow = 0
         gtk_adjustment_set_value(app.vadj, 0)
         var height: Int32 = 0
@@ -287,6 +346,45 @@ let onKey: @convention(c) (OpaquePointer?, guint, guint,
     }
 }
 
+let onSearchChanged: @convention(c) (OpaquePointer?, gpointer?) -> Void = { entry, _ in
+    MainActor.assumeIsolated {
+        guard let app, let entry else { return }
+        let text = String(cString: gtk_editable_get_text(entry))
+        app.coordinator.searchTerm = text
+        if let match = app.coordinator.currentMatch, let area = app.area {
+            app.scrollTo(row: match.row, height: Double(gtk_widget_get_height(area)))
+        }
+        app.updateStatus()
+        app.redraw()
+    }
+}
+
+@MainActor
+func advanceMatch(previous: Bool) {
+    guard let app, let area = app.area else { return }
+    if previous { app.coordinator.previousMatch() } else { app.coordinator.nextMatch() }
+    if let match = app.coordinator.currentMatch {
+        app.scrollTo(row: match.row, height: Double(gtk_widget_get_height(area)))
+    }
+    app.updateStatus()
+    app.redraw()
+}
+
+let onSearchActivate: @convention(c) (OpaquePointer?, gpointer?) -> Void = { _, _ in
+    MainActor.assumeIsolated { advanceMatch(previous: false) }
+}
+
+/// Shift+Return steps backwards, matching the app's Cmd-G / Shift-Cmd-G pair.
+let onSearchKey: @convention(c) (OpaquePointer?, guint, guint,
+                                 GdkModifierType, gpointer?) -> gboolean = { _, keyval, _, state, _ in
+    MainActor.assumeIsolated {
+        guard keyval == UInt32(GDK_KEY_Return) || keyval == UInt32(GDK_KEY_KP_Enter) else { return 0 }
+        let shift = (state.rawValue & GDK_SHIFT_MASK.rawValue) != 0
+        advanceMatch(previous: shift)
+        return 1
+    }
+}
+
 let onVValue: @convention(c) (UnsafeMutablePointer<GtkAdjustment>?, gpointer?) -> Void = { adj, _ in
     MainActor.assumeIsolated {
         app?.firstRow = Int(gtk_adjustment_get_value(adj))
@@ -329,6 +427,17 @@ let sortArg: (index: Int, descending: Bool)? = {
     guard let column = Int(parts.first ?? "") else { return nil }
     return (column, parts.count > 1 && parts[1].lowercased().hasPrefix("d"))
 }()
+// --snapshot <file.png> renders the grid straight to an image surface and
+// exits. Deterministic and unoccluded, unlike grabbing the window off screen.
+let snapshotPath: String? = {
+    guard let i = arguments.firstIndex(of: "--snapshot"), i + 1 < arguments.count else { return nil }
+    return arguments[i + 1]
+}()
+// --search <term> seeds the search box at startup (tests/screenshots).
+let searchArg: String? = {
+    guard let i = arguments.firstIndex(of: "--search"), i + 1 < arguments.count else { return nil }
+    return arguments[i + 1]
+}()
 
 let db = try Database(store: .inMemory)
 let conn = try db.connect()
@@ -362,6 +471,7 @@ MainActor.assumeIsolated {
     let coordinator = DataGridCoordinator(connection: conn)
     coordinator.switchTo(view: "data", columns: columnInfos)
     app = App(coordinator: coordinator)
+    app.attachHooks()
     if let sortArg {
         coordinator.toggleSort(columnSourceIndex: sortArg.index)      // -> ASC
         if sortArg.descending { coordinator.toggleSort(columnSourceIndex: sortArg.index) }
@@ -407,37 +517,169 @@ MainActor.assumeIsolated {
     connect(keys, "key-pressed", unsafeBitCast(onKey, to: GCallback.self))
     gtk_widget_add_controller(gtkWidget(area), asController(keys))
 
+    // Toolbar: search entry + match counter
+    let entry = gtk_entry_new()
+    app.searchEntry = entry
+    gtk_entry_set_placeholder_text(gtkCast(entry, to: GtkEntry.self), "Search loaded rows\u{2026}")
+    gtk_widget_set_hexpand(gtkWidget(entry), 1)
+    connect(UnsafeMutableRawPointer(gtkWidget(entry)), "changed",
+            unsafeBitCast(onSearchChanged, to: GCallback.self))
+    connect(UnsafeMutableRawPointer(gtkWidget(entry)), "activate",
+            unsafeBitCast(onSearchActivate, to: GCallback.self))
+    let entryKeys = gtk_event_controller_key_new()
+    connect(entryKeys, "key-pressed", unsafeBitCast(onSearchKey, to: GCallback.self))
+    gtk_widget_add_controller(gtkWidget(entry), asController(entryKeys))
+
+    let status = gtk_label_new("")
+    app.statusLabel = status
+    gtk_widget_set_size_request(gtkWidget(status), 170, -1)
+
+    let toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6)
+    gtk_widget_set_margin_top(gtkWidget(toolbar), 6)
+    gtk_widget_set_margin_bottom(gtkWidget(toolbar), 6)
+    gtk_widget_set_margin_start(gtkWidget(toolbar), 6)
+    gtk_widget_set_margin_end(gtkWidget(toolbar), 6)
+    gtk_box_append(gtkCast(toolbar, to: GtkBox.self), gtkWidget(entry))
+    gtk_box_append(gtkCast(toolbar, to: GtkBox.self), gtkWidget(status))
+
     let grid = gtk_grid_new()
     let gridPtr = gtkCast(grid, to: GtkGrid.self)
     gtk_grid_attach(gridPtr, gtkWidget(area), 0, 0, 1, 1)
     gtk_grid_attach(gridPtr, gtkWidget(gtk_scrollbar_new(GTK_ORIENTATION_VERTICAL, vadj)), 1, 0, 1, 1)
     gtk_grid_attach(gridPtr, gtkWidget(gtk_scrollbar_new(GTK_ORIENTATION_HORIZONTAL, hadj)), 0, 1, 1, 1)
-    gtk_window_set_child(gtkCast(window, to: GtkWindow.self), gtkWidget(grid))
+    gtk_widget_set_hexpand(gtkWidget(grid), 1)
+    gtk_widget_set_vexpand(gtkWidget(grid), 1)
+    let outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0)
+    gtk_box_append(gtkCast(outer, to: GtkBox.self), gtkWidget(toolbar))
+    gtk_box_append(gtkCast(outer, to: GtkBox.self), gtkWidget(grid))
+    gtk_window_set_child(gtkCast(window, to: GtkWindow.self), gtkWidget(outer))
+    if let searchArg {
+        gtk_editable_set_text(OpaquePointer(gtkWidget(entry)), searchArg)
+    }
+    app.updateStatus()
+    let onClose: @convention(c) (OpaquePointer?, gpointer?) -> gboolean = { _, _ in exit(0) }
+    connect(UnsafeMutableRawPointer(gtkWidget(window)), "close-request",
+            unsafeBitCast(onClose, to: GCallback.self))
     gtk_window_present(gtkCast(window, to: GtkWindow.self))
 }
 
-let loop = g_main_loop_new(nil, 0)
-mainLoop = loop
+// IMPORTANT: DataGridCoordinator hops to the main actor with
+// `Task { @MainActor in ... }`, which on Linux enqueues onto libdispatch's MAIN
+// QUEUE. `g_main_loop_run` blocks the thread and never drains that queue, so
+// applyPageLoaded/recomputeMatches would never run and pages would appear to
+// load but never surface. Invert the ownership: libdispatch owns the thread and
+// GTK is pumped from a main-queue timer, so both event systems make progress.
+let gtkPump = DispatchSource.makeTimerSource(queue: .main)
+gtkPump.schedule(deadline: .now(), repeating: .milliseconds(8), leeway: .milliseconds(2))
+gtkPump.setEventHandler {
+    while g_main_context_iteration(nil, 0) != 0 {}
+}
+
+// Matching scans LOADED rows only, so seed the term once the first page has
+// actually landed rather than at setup time.
+// Matching scans LOADED rows only. Seeding the entry text already fired
+// "changed" (which set the term against an empty store), so this waits for the
+// first page AND for matches to actually exist before scrolling to one --
+// setting `searchTerm` again would be a no-op `didSet`.
+if searchArg != nil {
+    let seed: @convention(c) (gpointer?) -> gboolean = { _ in
+        MainActor.assumeIsolated {
+            guard let app, let area = app.area, let term = searchArg else { return 0 }
+            guard app.store?.row(at: 0) != nil else {
+                app.ensure(0)
+                return 1
+            }
+            if app.coordinator.searchTermLower != term.lowercased() {
+                app.coordinator.searchTerm = term
+            }
+            guard let match = app.coordinator.currentMatch else { return 1 }
+            app.scrollTo(row: match.row, height: Double(gtk_widget_get_height(area)))
+            app.updateStatus()
+            app.redraw()
+            return 0
+        }
+    }
+    g_timeout_add(60, seed, nil)
+}
+
+if snapshotPath != nil {
+    let shoot: @convention(c) (gpointer?) -> gboolean = { _ in
+        MainActor.assumeIsolated {
+            guard let app, let path = snapshotPath else { return 0 }
+            // Wait for data, and for matches when a search was requested.
+            guard app.store?.row(at: 0) != nil else { app.ensure(0); return 1 }
+            if !app.coordinator.searchTermLower.isEmpty,
+               app.coordinator.currentMatch == nil { return 1 }
+
+            let w: Int32 = 900, h: Int32 = 520
+            // Don't race the --search seed timer: centre the match here.
+            if let match = app.coordinator.currentMatch {
+                app.scrollTo(row: match.row, height: Double(h))
+            }
+            let surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h)
+            let cr = cairo_create(surface)
+            drawFunc(nil, cr, w, h, nil)
+            cairo_destroy(cr)
+            cairo_surface_write_to_png(surface, path)
+            cairo_surface_destroy(surface)
+            print("wrote \(path)  firstRow=\(app.firstRow) "
+                  + "matches=\(app.coordinator.matchCount) "
+                  + "current=\(app.coordinator.currentMatch.map { "row \($0.row) col \($0.col)" } ?? "-")")
+            exit(0)
+        }
+    }
+    g_timeout_add(80, shoot, nil)
+}
 
 if headless {
+    // Two separate scripts: --search exercises matching, otherwise scroll+sort.
+    // They must not be mixed -- a sort rebuilds the RowStore, which discards
+    // loaded pages and therefore every match computed against them.
     let probe: @convention(c) (gpointer?) -> gboolean = { _ in
         MainActor.assumeIsolated {
             ticks += 1
-            guard let app else { return 0 }
-            let h = Double(gtk_widget_get_height(app.area))
+            guard let app, let area = app.area else { return 0 }
+            let h = Double(gtk_widget_get_height(area))
+            let searching = !app.coordinator.searchTermLower.isEmpty
+
+            if searching {
+                switch ticks {
+                case 3:
+                    print("matches: \(app.coordinator.matchCount)"
+                          + ", position \(app.coordinator.currentMatchPosition.map(String.init) ?? "-")"
+                          + ", current row \(app.coordinator.currentMatch.map { String($0.row) } ?? "-")")
+                    print("matching columns: \(app.coordinator.matchingColumnIndices.sorted())")
+                case 4:
+                    advanceMatch(previous: false)
+                    print("next     -> row \(app.coordinator.currentMatch.map { String($0.row) } ?? "-")")
+                case 5:
+                    advanceMatch(previous: true)
+                    print("previous -> row \(app.coordinator.currentMatch.map { String($0.row) } ?? "-")")
+                    print("firstRow after scroll-to-match: \(app.firstRow)")
+                    exit(0)
+                default: break
+                }
+                return 1
+            }
+
             switch ticks {
             case 2:
                 app.syncAdjustments(height: h)
                 app.scrollBy(rows: max(0, (app.store?.totalRowCount ?? 0) - 40), height: h)
                 print("scrolled to firstRow=\(app.firstRow), drew \(app.drawnRows) rows")
             case 4:
-                // Sort DESC on column 0 through the coordinator.
                 app.coordinator.toggleSort(columnSourceIndex: 0)
                 app.coordinator.toggleSort(columnSourceIndex: 0)
+                app.attachHooks()
                 app.firstRow = 0
                 app.syncAdjustments(height: h)
                 app.redraw()
-            case 6:
+            case 6...40:
+                // The rebuilt store pages in asynchronously; wait for row 0.
+                guard app.store?.row(at: 0) != nil else {
+                    app.ensure(0)
+                    return 1
+                }
                 let indicator = app.sortIndicator
                 let top = app.store?.row(at: 0).map { cells in
                     cells.map { c -> String in
@@ -446,8 +688,7 @@ if headless {
                 } ?? "<none>"
                 print("sort indicator: \(indicator.map { "col \($0.sourceIndex) " + ($0.ascending ? "ASC" : "DESC") } ?? "none")")
                 print("top row after sort: \(top)")
-                g_main_loop_quit(mainLoop)
-                return 0
+                exit(0)
             default: break
             }
             return 1
@@ -456,4 +697,5 @@ if headless {
     g_timeout_add(150, probe, nil)
 }
 
-g_main_loop_run(loop)
+gtkPump.resume()
+dispatchMain()

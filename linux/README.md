@@ -150,8 +150,14 @@ the row count.
 tvtv-gtk                          # 100M synthetic rows
 tvtv-gtk <file.parquet|.csv>      # a real file
 tvtv-gtk <file> --sort 3:desc     # apply a sort at startup
-tvtv-gtk <file> --headless        # pump the loop, scroll, sort, report, exit
+tvtv-gtk <file> --search note_42  # seed the search box
+tvtv-gtk <file> --snapshot o.png  # render offscreen to PNG and exit
+tvtv-gtk <file> --headless        # scripted scroll/sort/search check, then exit
 ```
+
+`--snapshot` renders through the same draw routine into a Cairo image surface,
+so UI can be verified without grabbing the window off the screen (where other
+windows occlude it).
 
 **It is driven by the real `DataGridCoordinator`.** Sorting, column geometry and
 paging are not reimplemented — clicking a header calls `toggleSort`, which
@@ -161,8 +167,37 @@ a Cairo/Pango draw routine.
 
 Working today: vertical + horizontal scrolling (wheel, scrollbars, and
 Up/Down/PageUp/PageDown/Home/End), click-a-header to cycle
-none → ascending → descending with a ▲/▼ indicator, and drag a header edge to
-resize a column.
+none → ascending → descending with a ▲/▼ indicator, drag a header edge to
+resize a column, and incremental search with a match counter — Return and
+Shift+Return step through matches, scrolling each into view. Highlighting
+mirrors `RowContentView`: the focused match wins over other matches in the row.
+
+Like the macOS grid, search scans **loaded rows only** — never a SQL scan — so
+the count is "N matches in what has been paged in".
+
+### Running GTK alongside Swift concurrency
+
+`DataGridCoordinator` hops to the main actor with `Task { @MainActor in ... }`,
+which on Linux enqueues onto **libdispatch's main queue**. `g_main_loop_run`
+blocks the thread and never drains that queue, so `applyPageLoaded` —
+and therefore `recomputeMatches` — never runs: pages load but nothing ever
+surfaces. The fix is to invert ownership. libdispatch owns the thread and GTK
+is pumped from a main-queue timer:
+
+```swift
+let gtkPump = DispatchSource.makeTimerSource(queue: .main)
+gtkPump.schedule(deadline: .now(), repeating: .milliseconds(8))
+gtkPump.setEventHandler { while g_main_context_iteration(nil, 0) != 0 {} }
+gtkPump.resume()
+dispatchMain()
+```
+
+Anything reusing this Swift core under GTK will hit the same wall.
+
+Relatedly, the front end must **never** assign `RowStore.onPageLoaded` — the
+coordinator owns it. `GridTableView.onReloadVisible` is the repaint hook, and it
+must be re-attached after every sort/filter because the coordinator builds a new
+`GridTableView` each time.
 
 GTK needs *a* display server but not specifically X11 — this build links both
 the Wayland and X11 backends (and broadway); pick with `GDK_BACKEND`. With no
