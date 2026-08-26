@@ -77,6 +77,22 @@ public final class GridTableHeaderView {
     public static let sortGlyphZoneWidth: CGFloat = 14.0
     public static let filterGlyphZoneWidth: CGFloat = 14.0
     public static let leadingGutterWidth: CGFloat = sortGlyphZoneWidth + filterGlyphZoneWidth
+    /// Breathing room between the trailing (filter) glyph and the label.
+    public static let labelLeadingGap: CGFloat = 8.0
+
+    // --- verbatim from GridTableHeaderView.swift ---
+    public static func sortGlyphZoneX(columnLeft: CGFloat) -> (left: CGFloat, right: CGFloat) {
+        (columnLeft, columnLeft + sortGlyphZoneWidth)
+    }
+
+    public static func filterGlyphZoneX(columnLeft: CGFloat) -> (left: CGFloat, right: CGFloat) {
+        let left = columnLeft + (leadingGutterWidth - filterGlyphZoneWidth)
+        return (left, left + filterGlyphZoneWidth)
+    }
+
+    public static func labelTextX(columnLeft: CGFloat) -> CGFloat {
+        columnLeft + leadingGutterWidth + labelLeadingGap
+    }
 
     public var columnLayout: ColumnLayout
     public var columnNames: [String]

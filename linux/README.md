@@ -192,7 +192,30 @@ Export, Edit**, plus **Save** while editing. Attach registers another
 parquet/csv/tsv as a queryable view named after the file
 (`DataSource.attach`'s sanitising rules) so it can be joined from the SQL box.
 
-A scrollbar with nothing to scroll is **hidden**, not left inert.
+A scrollbar with nothing to scroll is **hidden**, not left inert — so with no
+horizontal bar the vertical one runs the full height.
+
+### Matching the AppKit grid
+
+The drawing follows `GridTableHeaderView` / `RowContentView` rather than
+approximating them:
+
+- **Row pitch 22** — `rowHeight` 20 plus `intercellSpacingHeight` 2, as the
+  `NSTableView` is configured. Content paints in the top 20.
+- **Header gutter** — each column reserves `leadingGutterWidth` (28pt) for a
+  sort glyph then a filter glyph, with the label starting at `labelTextX`.
+  The sort glyph is a neutral "≡" until that column is the sort column, then a
+  filled accent triangle; the filter glyph is a funnel, filled when the column
+  has exclusions. Those helpers now live in the Linux shim, copied verbatim.
+- **Labels are `name (TYPE)`** — name in the label colour, type secondary.
+- **A `.null` cell draws blank**, not a "NULL" literal — `RowContentView`'s
+  documented choice. (The `tvtv-linux` CLI still prints NULL, where a blank
+  would be ambiguous against an empty string.)
+- **Grid line** at `cellRight - 0.5`, 0.5pt.
+- **Text ellipsizes** at the end rather than clipping, matching AppKit's
+  `.truncatesLastVisibleLine`.
+- A primary click on the **filter glyph zone** opens the quick filter; a
+  secondary click anywhere in the header still does too.
 Highlighting mirrors `RowContentView`: the focused match wins over other
 matches in the row.
 

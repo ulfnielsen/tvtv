@@ -14,10 +14,27 @@ import TVTVCore
 // 24.8 fixed point (~8.4M px). The vertical GtkAdjustment therefore carries a
 // ROW INDEX, not a pixel offset -- what NSTableView does internally.
 
+// Geometry mirrors the AppKit grid: NSTableView rowHeight 20 with a 2pt
+// intercell gap, so the row PITCH is 22 and content occupies the top 20.
 let rowHeight: Double = 20
-let headerHeight: Double = 26
-let cellPad: Double = 6
-let resizeZone: Double = 5
+let rowPitch: Double = Double(GridTableView.rowHeight + GridTableView.intercellSpacingHeight)
+let headerHeight: Double = 28
+let cellPad: Double = 4              // RowContentView's textRect inset
+let resizeZone: Double = Double(GridTableHeaderView.resizeHitZone)
+// Header gutter: [sort glyph][filter glyph] then a gap, then the label.
+let gutter: Double = Double(GridTableHeaderView.leadingGutterWidth)
+let sortZone: Double = Double(GridTableHeaderView.sortGlyphZoneWidth)
+let filterZone: Double = Double(GridTableHeaderView.filterGlyphZoneWidth)
+let labelGap: Double = Double(GridTableHeaderView.labelLeadingGap)
+
+// Palette approximating the macOS semantic colours the AppKit views use.
+let cLabel      = (0.10, 0.10, 0.12)
+let cSecondary  = (0.45, 0.45, 0.50)
+let cAccent     = (0.21, 0.45, 0.85)
+let cGridLine   = (0.85, 0.85, 0.87)
+let cHeaderBg   = (0.96, 0.96, 0.97)
+let cSeparator  = (0.78, 0.78, 0.81)
+let cBanding    = (0.975, 0.975, 0.98)
 
 @MainActor
 final class App {
@@ -98,7 +115,7 @@ final class App {
     }
 
     func visibleRowCount(height: Double) -> Int {
-        max(1, Int(((height - headerHeight) / rowHeight).rounded(.down)))
+        max(1, Int(((height - headerHeight) / rowPitch).rounded(.down)))
     }
 
     func scrollBy(rows: Int, height: Double) {
@@ -245,6 +262,12 @@ func setColor(_ cr: OpaquePointer?, _ r: Double, _ g: Double, _ b: Double) {
     cairo_set_source_rgb(cr, r, g, b)
 }
 
+/// Pango's units are 1/1024 px.
+let pangoScale: Double = 1024
+
+/// Draws one clipped, end-ellipsized run of text -- AppKit truncates the same
+/// way via `.truncatesLastVisibleLine`, so a too-narrow column reads as
+/// "score (DECI…" rather than a hard cut.
 func showText(_ cr: OpaquePointer?, _ layout: OpaquePointer?, _ text: String,
               _ x: Double, _ y: Double, _ maxWidth: Double) {
     guard maxWidth > 2 else { return }
@@ -253,8 +276,66 @@ func showText(_ cr: OpaquePointer?, _ layout: OpaquePointer?, _ text: String,
     cairo_clip(cr)
     cairo_move_to(cr, x, y + 2)
     pango_layout_set_text(layout, text, -1)
+    pango_layout_set_width(layout, Int32(maxWidth * pangoScale))
+    pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END)
     pango_cairo_show_layout(cr, layout)
+    // Measuring callers (the header's type suffix) need the natural width.
+    pango_layout_set_width(layout, -1)
+    pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_NONE)
     cairo_restore(cr)
+}
+
+/// Sort pictograph: a neutral three-line "≡" when this column is not the sort
+/// column, or a filled triangle in the accent colour pointing the sort way.
+/// Same shape language as GridTableHeaderView.drawSortGlyph.
+func drawSortGlyph(_ cr: OpaquePointer?, _ rect: CGRect, ascending: Bool?) {
+    guard rect.width > 0, rect.height > 0 else { return }
+    guard let ascending else {
+        setColor(cr, cSecondary.0, cSecondary.1, cSecondary.2)
+        cairo_set_line_width(cr, 1.2)
+        let inset = Double(rect.width) * 0.15
+        for step in 1...3 {
+            let y = Double(rect.minY) + Double(rect.height) * (Double(step) / 4)
+            cairo_move_to(cr, Double(rect.minX) + inset, y)
+            cairo_line_to(cr, Double(rect.maxX) - inset, y)
+        }
+        cairo_stroke(cr)
+        return
+    }
+    let apexY = ascending ? Double(rect.minY) : Double(rect.maxY)
+    let baseY = ascending ? Double(rect.maxY) : Double(rect.minY)
+    let inset = Double(rect.width) * 0.18
+    setColor(cr, cAccent.0, cAccent.1, cAccent.2)
+    cairo_move_to(cr, Double(rect.midX), apexY)
+    cairo_line_to(cr, Double(rect.maxX) - inset, baseY)
+    cairo_line_to(cr, Double(rect.minX) + inset, baseY)
+    cairo_close_path(cr)
+    cairo_fill(cr)
+}
+
+/// Funnel pictograph, filled in the accent colour when the column is filtered
+/// and lightly stroked otherwise. Geometry from drawFilterGlyph.
+func drawFilterGlyph(_ cr: OpaquePointer?, _ rect: CGRect, active: Bool) {
+    guard rect.width > 0, rect.height > 0 else { return }
+    let stemHalf = Double(rect.width) * 0.12
+    let topInset = Double(rect.width) * 0.08
+    let neckY = Double(rect.minY) + Double(rect.height) * 0.55
+    let midX = Double(rect.midX)
+    cairo_move_to(cr, Double(rect.minX) + topInset, Double(rect.minY))
+    cairo_line_to(cr, Double(rect.maxX) - topInset, Double(rect.minY))
+    cairo_line_to(cr, midX + stemHalf, neckY)
+    cairo_line_to(cr, midX + stemHalf, Double(rect.maxY))
+    cairo_line_to(cr, midX - stemHalf, Double(rect.maxY))
+    cairo_line_to(cr, midX - stemHalf, neckY)
+    cairo_close_path(cr)
+    if active {
+        setColor(cr, cAccent.0, cAccent.1, cAccent.2)
+        cairo_fill(cr)
+    } else {
+        setColor(cr, cSecondary.0, cSecondary.1, cSecondary.2)
+        cairo_set_line_width(cr, 1.2)
+        cairo_stroke(cr)
+    }
 }
 
 let drawFunc: @convention(c) (UnsafeMutablePointer<GtkDrawingArea>?, OpaquePointer?,
@@ -286,7 +367,7 @@ let drawFunc: @convention(c) (UnsafeMutablePointer<GtkDrawingArea>?, OpaquePoint
         var y = headerHeight
         for index in first..<max(first, last) {
             if index % 2 == 1 {
-                setColor(cr, 0.97, 0.97, 0.98)
+                setColor(cr, cBanding.0, cBanding.1, cBanding.2)
                 cairo_rectangle(cr, 0, y, w, rowHeight)
                 cairo_fill(cr)
             }
@@ -317,24 +398,25 @@ let drawFunc: @convention(c) (UnsafeMutablePointer<GtkDrawingArea>?, OpaquePoint
                         }
                     }
 
+                    // A .null cell draws BLANK, not a "NULL" literal --
+                    // RowContentView's documented choice.
                     let value: String
                     switch cells[source] {
                     case .null:
-                        setColor(cr, 0.62, 0.62, 0.67)
-                        value = "NULL"
+                        value = ""
                     case .text(let t):
-                        setColor(cr, 0.1, 0.1, 0.12)
                         value = t
                     }
+                    setColor(cr, cLabel.0, cLabel.1, cLabel.2)
                     showText(cr, text, value, cellX + cellPad, y, cellW - cellPad * 2)
                 }
             }
-            y += rowHeight
+            y += rowPitch
         }
 
-        // Column separators
-        setColor(cr, 0.88, 0.88, 0.90)
-        cairo_set_line_width(cr, 1)
+        // Right grid line per column at cellRight - 0.5, matching RowContentView.
+        setColor(cr, cGridLine.0, cGridLine.1, cGridLine.2)
+        cairo_set_line_width(cr, 0.5)
         for display in visibleColumns {
             let edge = Double(columns.xPosition(displayIndex: display)
                 + columns.displayWidths[display]) + dx
@@ -344,33 +426,60 @@ let drawFunc: @convention(c) (UnsafeMutablePointer<GtkDrawingArea>?, OpaquePoint
         cairo_stroke(cr)
 
         // Header last, so no row can overdraw it
-        setColor(cr, 0.93, 0.93, 0.95)
+        setColor(cr, cHeaderBg.0, cHeaderBg.1, cHeaderBg.2)
         cairo_rectangle(cr, 0, 0, w, headerHeight)
         cairo_fill(cr)
-        setColor(cr, 0.75, 0.75, 0.78)
+        setColor(cr, cSeparator.0, cSeparator.1, cSeparator.2)
+        cairo_set_line_width(cr, 1)
         cairo_move_to(cr, 0, headerHeight - 0.5)
         cairo_line_to(cr, w, headerHeight - 0.5)
         cairo_stroke(cr)
 
         let names = app.names
+        let types = app.coordinator.headerView?.columnTypes ?? []
         let indicator = app.sortIndicator
+        let filtered = app.coordinator.headerView?.filteredColumns ?? []
+        let searched = app.coordinator.headerView?.searchedColumns ?? []
+        let headerFont = pango_font_description_from_string("Sans 9")
+        let glyphTop = (headerHeight - 11) / 2
         for display in visibleColumns {
             let source = columns.sourceIndex(displayIndex: display)
             guard source < names.count else { continue }
             let cellX = Double(columns.xPosition(displayIndex: display)) + dx
             let cellW = Double(columns.displayWidths[display])
-            var label = names[source]
-            if app.coordinator.headerView?.filteredColumns.contains(source) == true {
-                label = "\u{25BE} " + label          // funnel-ish filter marker
+
+            // A column whose NAME matches the search term gets a quiet tint.
+            if searched.contains(source) {
+                setColor(cr, 1.0, 0.93, 0.70)
+                cairo_rectangle(cr, cellX, 0, cellW, headerHeight)
+                cairo_fill(cr)
             }
-            if let indicator, indicator.sourceIndex == source {
-                label += indicator.ascending ? "  \u{25B2}" : "  \u{25BC}"
-                setColor(cr, 0.05, 0.05, 0.08)
-            } else {
-                setColor(cr, 0.25, 0.25, 0.3)
+
+            // Glyph gutter: sort zone then filter zone, both leading.
+            let sortRect = CGRect(x: cellX + 2, y: glyphTop, width: sortZone - 4, height: 11)
+            drawSortGlyph(cr, sortRect,
+                          ascending: indicator?.sourceIndex == source ? indicator?.ascending : nil)
+            let filterRect = CGRect(x: cellX + sortZone + 2, y: glyphTop,
+                                    width: filterZone - 4, height: 11)
+            drawFilterGlyph(cr, filterRect, active: filtered.contains(source))
+
+            // "name (TYPE)" -- name in the label colour, type secondary.
+            pango_layout_set_font_description(text, headerFont)
+            let labelX = cellX + gutter + labelGap
+            let available = cellW - gutter - labelGap - 4
+            setColor(cr, cLabel.0, cLabel.1, cLabel.2)
+            showText(cr, text, names[source], labelX, 4, available)
+            if source < types.count, !types[source].isEmpty {
+                var nameWidth: Int32 = 0
+                pango_layout_set_text(text, names[source], -1)
+                pango_layout_get_pixel_size(text, &nameWidth, nil)
+                setColor(cr, cSecondary.0, cSecondary.1, cSecondary.2)
+                showText(cr, text, " (\(types[source]))",
+                         labelX + Double(nameWidth), 4, available - Double(nameWidth))
             }
-            showText(cr, text, label, cellX + cellPad, 3, cellW - cellPad * 2)
+            pango_layout_set_font_description(text, font)
         }
+        pango_font_description_free(headerFont)
 
         // Minimap: scroll-position overview, bottom-right. The geometry is
         // MinimapOverlayView's, copied verbatim into the shim and under test.
@@ -456,7 +565,7 @@ let onPressed: @convention(c) (OpaquePointer?, Int32,
         if y >= headerHeight {
             // Body: a double-click starts editing that cell.
             guard nPress >= 2, let display = column(at: x), let store = app.store else { return }
-            let row = app.firstRow + Int((y - headerHeight) / rowHeight)
+            let row = app.firstRow + Int((y - headerHeight) / rowPitch)
             guard row < store.totalRowCount else { return }
             beginCellEdit(row: row, displayColumn: display, at: CGPoint(x: x, y: y))
             return
@@ -465,6 +574,16 @@ let onPressed: @convention(c) (OpaquePointer?, Int32,
             app.resizingColumn = edge
             app.resizeStartWidth = Double(app.layout?.displayWidths[edge] ?? 0)
             return
+        }
+        // The filter glyph's own zone opens the quick filter on a PRIMARY
+        // click, matching the macOS header's glyph affordance.
+        if let display = column(at: x), let columns = app.layout {
+            let left = Double(columns.xPosition(displayIndex: display)) - app.scrollX
+            let zone = GridTableHeaderView.filterGlyphZoneX(columnLeft: CGFloat(left))
+            if x >= Double(zone.left), x <= Double(zone.right) {
+                presentFilterPopover(displayIndex: display, anchorX: x)
+                return
+            }
         }
         // Defer: this is a sort only if the press does not turn into a drag.
         app.pressedColumn = column(at: x)
