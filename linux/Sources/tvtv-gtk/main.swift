@@ -42,7 +42,11 @@ final class App {
     var editingCell: (row: Int, displayColumn: Int)?
     var fileURL: URL?
     var sqlEntry: UnsafeMutablePointer<GtkWidget>?
+    var completionPopover: UnsafeMutablePointer<GtkWidget>?
+    var completionSuggestions: [String] = []
     var sourceView: String = "data"
+    /// The view currently on screen: the file's own view, or the SQL result.
+    var currentViewName: String = "data"
     var sourceColumns: [ColumnInfo] = []
     var drawnRows = 0
     var searchEntry: UnsafeMutablePointer<GtkWidget>?
@@ -507,6 +511,22 @@ let onKey: @convention(c) (OpaquePointer?, guint, guint,
             return 1
         }
         let shift = (state.rawValue & GDK_SHIFT_MASK.rawValue) != 0
+        if ctrl, keyval == UInt32(GDK_KEY_e) {
+            guard let window = app.window else { return 1 }
+            let dialog = gtk_file_dialog_new()
+            let base = app.fileURL?.deletingPathExtension().lastPathComponent ?? "export"
+            gtk_file_dialog_set_initial_name(dialog, "\(base).csv")
+            gtk_file_dialog_save(dialog, gtkCast(window, to: GtkWindow.self), nil,
+                                 onExportReady, nil)
+            return 1
+        }
+        if ctrl, keyval == UInt32(GDK_KEY_o) {
+            guard let window = app.window else { return 1 }
+            let dialog = gtk_file_dialog_new()
+            gtk_file_dialog_open(dialog, gtkCast(window, to: GtkWindow.self), nil,
+                                 onAttachReady, nil)
+            return 1
+        }
         if ctrl, shift, keyval == UInt32(GDK_KEY_s) || keyval == UInt32(GDK_KEY_S) {
             presentSaveAs()
             return 1
@@ -680,16 +700,213 @@ let onSecondary: @convention(c) (OpaquePointer?, Int32, Double, Double,
     }
 }
 
+/// Export completion: chosen path -> COPY the current view to CSV.
+let onExportReady: @convention(c) (UnsafeMutablePointer<_GObject>?, OpaquePointer?,
+                                   UnsafeMutableRawPointer?) -> Void = { source, result, _ in
+    MainActor.assumeIsolated {
+        guard let source else { return }
+        var error: UnsafeMutablePointer<GError>? = nil
+        guard let file = gtk_file_dialog_save_finish(OpaquePointer(source), result, &error) else {
+            if let error { g_error_free(error) }
+            return
+        }
+        defer { g_object_unref(UnsafeMutableRawPointer(file)) }
+        guard let raw = g_file_get_path(file) else { return }
+        let path = String(cString: raw)
+        g_free(raw)
+        if let problem = exportCSV(to: path) {
+            FileHandle.standardError.write(Data("tvtv-gtk: \(problem)\n".utf8))
+        } else {
+            print("exported \(path)")
+        }
+    }
+}
+
+/// Attach completion: chosen file -> a queryable view.
+let onAttachReady: @convention(c) (UnsafeMutablePointer<_GObject>?, OpaquePointer?,
+                                   UnsafeMutableRawPointer?) -> Void = { source, result, _ in
+    MainActor.assumeIsolated {
+        guard let app, let source else { return }
+        var error: UnsafeMutablePointer<GError>? = nil
+        guard let file = gtk_file_dialog_open_finish(OpaquePointer(source), result, &error) else {
+            if let error { g_error_free(error) }
+            return
+        }
+        defer { g_object_unref(UnsafeMutableRawPointer(file)) }
+        guard let raw = g_file_get_path(file) else { return }
+        let path = String(cString: raw)
+        g_free(raw)
+        do {
+            let name = try attachFile(URL(fileURLWithPath: path))
+            gtk_label_set_text(OpaquePointer(app.statusLabel!), "attached as \(name)")
+        } catch {
+            FileHandle.standardError.write(
+                Data("tvtv-gtk: \(error.localizedDescription)\n".utf8))
+        }
+    }
+}
+
 /// Save As completion: pull the chosen path off the GAsyncResult and write.
 /// Runs the SQL box's contents through the coordinator, which republishes the
 /// grid against `query_result`. An empty box returns to the file's own view.
+/// The identifier fragment under the caret: the run of identifier characters
+/// immediately before it. `sqlCompletions` wants exactly this, and returns
+/// nothing for an empty prefix.
+func identifierFragment(in text: String, caret: Int) -> (text: String, start: Int)? {
+    let characters = Array(text)
+    let end = min(max(caret, 0), characters.count)
+    var start = end
+    while start > 0 {
+        let c = characters[start - 1]
+        guard c.isLetter || c.isNumber || c == "_" else { break }
+        start -= 1
+    }
+    guard start < end else { return nil }
+    return (String(characters[start..<end]), start)
+}
+
+/// Replace the fragment under the caret with `suggestion`.
+@MainActor
+func acceptCompletion(_ suggestion: String) {
+    guard let app, let entry = app.sqlEntry else { return }
+    let editable = OpaquePointer(gtkWidget(entry))
+    let text = String(cString: gtk_editable_get_text(editable))
+    let caret = Int(gtk_editable_get_position(editable))
+    guard let fragment = identifierFragment(in: text, caret: caret) else { return }
+    var characters = Array(text)
+    characters.replaceSubrange(fragment.start..<(fragment.start + fragment.text.count),
+                               with: Array(suggestion))
+    gtk_editable_set_text(editable, String(characters))
+    gtk_editable_set_position(editable, Int32(fragment.start + suggestion.count))
+    dismissCompletions()
+}
+
+@MainActor
+func dismissCompletions() {
+    guard let app, let popover = app.completionPopover else { return }
+    gtk_popover_popdown(gtkCast(popover, to: GtkPopover.self))
+}
+
+let onCompletionClicked: @convention(c) (OpaquePointer?, gpointer?) -> Void = { button, _ in
+    MainActor.assumeIsolated {
+        guard let button else { return }
+        let label = gtk_button_get_label(gtkCast(
+            UnsafeMutableRawPointer(button).assumingMemoryBound(to: GtkWidget.self),
+            to: GtkButton.self))
+        guard let label else { return }
+        acceptCompletion(String(cString: label))
+    }
+}
+
+/// Recompute suggestions from the tested `sqlCompletions` and show them.
+let onSQLChanged: @convention(c) (OpaquePointer?, gpointer?) -> Void = { entry, _ in
+    MainActor.assumeIsolated {
+        guard let app, let entry, let sqlEntry = app.sqlEntry else { return }
+        let text = String(cString: gtk_editable_get_text(entry))
+        let caret = Int(gtk_editable_get_position(entry))
+        guard let fragment = identifierFragment(in: text, caret: caret) else {
+            app.completionSuggestions = []
+            dismissCompletions()
+            return
+        }
+        let tables = ["data", DataGridCoordinator.queryResultView]
+        let suggestions = sqlCompletions(prefix: fragment.text,
+                                         tables: tables,
+                                         columns: app.sourceColumns.map(\.name))
+        app.completionSuggestions = Array(suggestions.prefix(8))
+        guard !app.completionSuggestions.isEmpty else {
+            dismissCompletions()
+            return
+        }
+
+        if let old = app.completionPopover {
+            gtk_widget_unparent(gtkWidget(old))
+            app.completionPopover = nil
+        }
+        let list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0)
+        for suggestion in app.completionSuggestions {
+            let button = gtk_button_new_with_label(suggestion)
+            gtk_button_set_has_frame(gtkCast(button, to: GtkButton.self), 0)
+            gtk_widget_set_halign(gtkWidget(button), GTK_ALIGN_FILL)
+            connect(UnsafeMutableRawPointer(gtkWidget(button)), "clicked",
+                    unsafeBitCast(onCompletionClicked, to: GCallback.self))
+            gtk_box_append(gtkCast(list, to: GtkBox.self), gtkWidget(button))
+        }
+        let popover = gtk_popover_new()
+        // autohide would grab focus away from the entry mid-typing.
+        gtk_popover_set_autohide(gtkCast(popover, to: GtkPopover.self), 0)
+        gtk_popover_set_child(gtkCast(popover, to: GtkPopover.self), gtkWidget(list))
+        gtk_widget_set_parent(gtkWidget(popover), gtkWidget(sqlEntry))
+        gtk_popover_set_position(gtkCast(popover, to: GtkPopover.self), GTK_POS_BOTTOM)
+        app.completionPopover = popover
+        gtk_popover_popup(gtkCast(popover, to: GtkPopover.self))
+    }
+}
+
+/// Tab accepts the first suggestion; Escape dismisses.
+let onSQLKey: @convention(c) (OpaquePointer?, guint, guint,
+                              GdkModifierType, gpointer?) -> gboolean = { _, keyval, _, _, _ in
+    MainActor.assumeIsolated {
+        guard let app else { return 0 }
+        if keyval == UInt32(GDK_KEY_Escape) {
+            dismissCompletions()
+            return 1
+        }
+        guard keyval == UInt32(GDK_KEY_Tab), let first = app.completionSuggestions.first
+        else { return 0 }
+        acceptCompletion(first)
+        return 1
+    }
+}
+
+/// Attach another file as a queryable view, mirroring DataSource.attach:
+/// a sanitised identifier from the file's base name, never clashing with
+/// `data`. The attached name is then usable from the SQL box.
+@MainActor
+func attachFile(_ url: URL) throws -> String {
+    guard let app else { throw OpenFailure(message: "not ready") }
+    let path = url.path.replacingOccurrences(of: "'", with: "''")
+    let source: String
+    switch url.pathExtension.lowercased() {
+    case "parquet": source = "read_parquet('\(path)')"
+    case "csv", "tsv": source = "read_csv('\(path)', auto_detect=true)"
+    default: throw OpenFailure(message: "cannot attach .\(url.pathExtension) (parquet, csv, tsv)")
+    }
+    var name = String(url.deletingPathExtension().lastPathComponent
+        .map { $0.isLetter || $0.isNumber || $0 == "_" ? $0 : "_" })
+    if name.isEmpty || !(name.first?.isLetter ?? false) { name = "t_" + name }
+    if name == "data" { name = "t_" + name }
+    let quoted = name.replacingOccurrences(of: "\"", with: "\"\"")
+    try app.connection.execute(
+        "CREATE OR REPLACE VIEW \"\(quoted)\" AS SELECT * FROM \(source)")
+    return name
+}
+
+/// Export the current view to CSV -- COPY (SELECT * FROM <view>) TO ... as
+/// AppModel.exportCSV does.
+@MainActor
+func exportCSV(to path: String) -> String? {
+    guard let app else { return "not ready" }
+    let view = app.coordinator.isEditing ? DataGridCoordinator.editView : app.currentViewName
+    let escaped = path.replacingOccurrences(of: "'", with: "''")
+    do {
+        try app.connection.execute(
+            "COPY (SELECT * FROM \"\(view)\") TO '\(escaped)' (FORMAT CSV, HEADER)")
+        return nil
+    } catch {
+        return "export failed: \(error)"
+    }
+}
+
 let onRunQuery: @convention(c) (OpaquePointer?, gpointer?) -> Void = { entry, _ in
     MainActor.assumeIsolated {
         guard let app, let entry else { return }
+        dismissCompletions()
         let sql = String(cString: gtk_editable_get_text(entry))
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if sql.isEmpty {
             app.coordinator.switchTo(view: app.sourceView, columns: app.sourceColumns)
+            app.currentViewName = app.sourceView
             app.attachHooks()
             app.firstRow = 0
             app.updateStatus()
@@ -700,6 +917,7 @@ let onRunQuery: @convention(c) (OpaquePointer?, gpointer?) -> Void = { entry, _ 
         Task { @MainActor in
             do {
                 try await app.coordinator.runQuery(sql)
+                app.currentViewName = DataGridCoordinator.queryResultView
                 app.attachHooks()
                 app.firstRow = 0
                 gtk_adjustment_set_value(app.vadj, 0)
@@ -894,6 +1112,22 @@ let sqlArg: String? = {
     guard let i = arguments.firstIndex(of: "--sql"), i + 1 < arguments.count else { return nil }
     return arguments[i + 1]
 }()
+// --complete "<sql>" prints the completions for the caret at end-of-text, so
+// the fragment extraction and provider wiring are checkable without a popup.
+let completeArg: String? = {
+    guard let i = arguments.firstIndex(of: "--complete"), i + 1 < arguments.count else { return nil }
+    return arguments[i + 1]
+}()
+// --attach <file> registers another file as a queryable view; --export-csv
+// <path> writes the current view out.
+let attachArg: String? = {
+    guard let i = arguments.firstIndex(of: "--attach"), i + 1 < arguments.count else { return nil }
+    return arguments[i + 1]
+}()
+let exportArg: String? = {
+    guard let i = arguments.firstIndex(of: "--export-csv"), i + 1 < arguments.count else { return nil }
+    return arguments[i + 1]
+}()
 // --search <term> seeds the search box at startup (tests/screenshots).
 let searchArg: String? = {
     guard let i = arguments.firstIndex(of: "--search"), i + 1 < arguments.count else { return nil }
@@ -1055,6 +1289,11 @@ MainActor.assumeIsolated {
     gtk_widget_set_hexpand(gtkWidget(sql), 1)
     connect(UnsafeMutableRawPointer(gtkWidget(sql)), "activate",
             unsafeBitCast(onRunQuery, to: GCallback.self))
+    connect(UnsafeMutableRawPointer(gtkWidget(sql)), "changed",
+            unsafeBitCast(onSQLChanged, to: GCallback.self))
+    let sqlKeys = gtk_event_controller_key_new()
+    connect(sqlKeys, "key-pressed", unsafeBitCast(onSQLKey, to: GCallback.self))
+    gtk_widget_add_controller(gtkWidget(sql), asController(sqlKeys))
 
     let toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6)
     gtk_widget_set_margin_top(gtkWidget(toolbar), 6)
@@ -1114,6 +1353,25 @@ MainActor.assumeIsolated {
         } else {
             print("saved to \(saveToArg)  dirty=\(app.coordinator.isDirty)")
         }
+    }
+    if let attachArg {
+        do {
+            let name = try attachFile(URL(fileURLWithPath: attachArg))
+            print("attached \(attachArg) as view '\(name)'")
+        } catch {
+            print("attach failed: \(error.localizedDescription)")
+        }
+    }
+    if let completeArg {
+        let fragment = identifierFragment(in: completeArg, caret: completeArg.count)
+        let suggestions = fragment.map {
+            sqlCompletions(prefix: $0.text,
+                           tables: ["data", DataGridCoordinator.queryResultView],
+                           columns: app.sourceColumns.map(\.name))
+        } ?? []
+        print("fragment: \(fragment?.text ?? "<none>")")
+        print("completions: \(suggestions.prefix(8).joined(separator: ", "))")
+        exit(0)
     }
     if let sqlArg {
         gtk_editable_set_text(OpaquePointer(gtkWidget(sql)), sqlArg)
@@ -1176,6 +1434,24 @@ if searchArg != nil {
         }
     }
     g_timeout_add(60, seed, nil)
+}
+
+// runQuery is async, so an --export-csv issued alongside --sql must wait for
+// the query to settle or it would export the file's own view instead.
+if exportArg != nil {
+    let run: @convention(c) (gpointer?) -> gboolean = { _ in
+        MainActor.assumeIsolated {
+            guard let app, let path = exportArg else { return 0 }
+            guard app.store?.row(at: 0) != nil else { app.ensure(0); return 1 }
+            if let problem = exportCSV(to: path) {
+                print(problem)
+            } else {
+                print("exported \(app.currentViewName) to \(path)")
+            }
+            return 0
+        }
+    }
+    g_timeout_add(70, run, nil)
 }
 
 if snapshotPath != nil {

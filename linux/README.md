@@ -155,6 +155,9 @@ tvtv-gtk <file> --exclude 'note:note_1,(null)'   # apply a quick filter
 tvtv-gtk <file> --move 3:0        # reorder a column
 tvtv-gtk <file> --edit 5:1=new --undo --save-to out.parquet   # edit path
 tvtv-gtk <file> --sql "SELECT ..."   # run a query at startup
+tvtv-gtk <file> --attach other.csv   # register another file as a view
+tvtv-gtk <file> --export-csv out.csv # write the current view out
+tvtv-gtk <file> --complete "SELECT no"   # show SQL completions for a caret
 tvtv-gtk <file> --snapshot o.png  # render offscreen to PNG and exit
 tvtv-gtk <file> --headless        # scripted scroll/sort/search check, then exit
 ```
@@ -179,7 +182,14 @@ values plus `(null)`; unchecked means excluded, and filtered columns get a ▾
 marker), drag-to-reorder columns, a click-to-jump minimap, and **cell editing**
 — double-click a cell to edit, Ctrl+Z to undo, Ctrl+S to write back,
 Ctrl+Shift+S for Save As — and a **SQL box** that runs a query over the file as
-`data` (Return to run, empty to return to the file's own view).
+`data` (Return to run, empty to return to the file's own view) with
+**autocomplete** — Tab accepts the first suggestion, Escape dismisses, and the
+suggestions come from the ported `sqlCompletions`, so columns rank ahead of
+tables ahead of keywords.
+
+Ctrl+O attaches another parquet/csv/tsv as a queryable view named after the
+file (`DataSource.attach`'s sanitising rules), so it can be joined from the SQL
+box. Ctrl+E exports the current view to CSV.
 Highlighting mirrors `RowContentView`: the focused match wins over other
 matches in the row.
 
@@ -234,14 +244,16 @@ display at all, `gtk_init` fails, so CI needs Xvfb or a compositor.
 
 ## Remaining work
 
+- **QuickLook has no Linux analog.** A GNOME thumbnailer is the nearest thing
+  and is a genuinely separate piece of work.
+- **The file dialogs are unexercised.** Save As, Ctrl+E export and Ctrl+O attach
+  all open a `GtkFileDialog`, which cannot be scripted headlessly. The writes
+  and the attach beneath them are covered by `--save-to` / `--export-csv` /
+  `--attach`; the dialogs themselves are not.
 - **Ctrl+S overwrites the opened file with no confirmation**, matching ⌘S on
   macOS. Ctrl+Shift+S (Save As) is the non-destructive path. The Save As dialog
   itself has NOT been exercised interactively — only the write beneath it, via
   `--save-to`.
-- **SQL autocomplete** — `Completion` is ported and tested, but the SQL box is a
-  plain entry with no completion popup.
-- **Attach a second file as a table** — `DataSource.attach` lives in the app
-  layer and is not ported.
 - **Query errors are vague.** duckdb-swift reports most failures as
   `connectionQueryError(reason: nil)` with no detail, so the message echoes the
   offending SQL because that is the only useful context available.
