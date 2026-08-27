@@ -99,6 +99,10 @@ final class App {
     /// change rather than every frame (GridTableView.reportVisibleRows does the
     /// same).
     var lastReportedRange: ClosedRange<Int>?
+    /// The visible range the last draw wanted, and how long it has held still.
+    var pendingRange: Range<Int>?
+    var settledRange: Range<Int>?
+    var stableTicks = 0
 
     /// Make sure EVERY page the viewport spans is requested, not just the one
     /// holding the first row. A viewport straddling a page boundary otherwise
@@ -113,6 +117,26 @@ final class App {
         }
         _ = store
     }
+
+    /// Called on a timer: once the visible range has held still briefly,
+    /// request its pages and publish it. Scrolling past a position no longer
+    /// costs a page load, so the settled page is first in the queue rather
+    /// than last.
+    func settleTick() {
+        guard let range = pendingRange, !range.isEmpty else { return }
+        if range == settledRange { return }          // already requested
+        guard range == lastSeenRange else {           // still moving
+            lastSeenRange = range
+            stableTicks = 0
+            return
+        }
+        stableTicks += 1
+        guard stableTicks >= 3 else { return }        // ~150ms at a 50ms tick
+        settledRange = range
+        ensureVisible(first: range.lowerBound, last: range.upperBound)
+        reportVisibleRows(first: range.lowerBound, last: range.upperBound - 1)
+    }
+    var lastSeenRange: Range<Int>?
 
     /// Hand the visible range to the coordinator, which drives prefetch and the
     /// debounced visible-rows publish. Without this its prefetch never runs and
@@ -286,6 +310,8 @@ final class App {
 @MainActor var app: App!
 var ticks = 0
 var elapsed = 0
+var step = 0
+var seed = 12345
 
 // MARK: - drawing helpers
 
@@ -392,10 +418,12 @@ let drawFunc: @convention(c) (UnsafeMutablePointer<GtkDrawingArea>?, OpaquePoint
         let rowsPerPage = app.visibleRowCount(height: h) + 1
         let first = app.firstRow
         let last = min(first + rowsPerPage, app.store?.totalRowCount ?? 0)
-        if last > first {
-            app.ensureVisible(first: first, last: last)
-            app.reportVisibleRows(first: first, last: last - 1)
-        }
+        // NOTE: page loads are deliberately NOT requested here. Requesting on
+        // every frame queues a page for every position scrolled through, and
+        // RowStore serves them FIFO with no cancellation -- so the page you
+        // actually stopped on ends up behind all of them. `settleTick` below
+        // requests only the range you came to rest on.
+        app.pendingRange = first..<last
         app.drawnRows = max(0, last - first)
 
         var y = headerHeight
@@ -1421,7 +1449,7 @@ let headless = arguments.contains("--headless")
 /// the `1900x1230` of `--size`) is mistaken for the file path.
 let valueFlags: Set<String> = [
     "--size", "--sort", "--search", "--exclude", "--move", "--sql", "--snapshot",
-    "--edit", "--save-to", "--attach", "--export-csv", "--complete", "--at", "--watch",
+    "--edit", "--save-to", "--attach", "--export-csv", "--complete", "--at", "--watch", "--scroll-test",
 ]
 let filePath: String? = {
     var index = 0
@@ -1518,6 +1546,12 @@ let atArg: Int? = {
 // how many visible rows are present each tick. Answers "does it ever catch up".
 let watchArg: Int? = {
     guard let i = arguments.firstIndex(of: "--watch"), i + 1 < arguments.count else { return nil }
+    return Int(arguments[i + 1])
+}()
+// --scroll-test <n>: jump to n pseudo-random rows 150ms apart (as scrolling
+// around does), then settle and report how long the settled page takes.
+let scrollTestArg: Int? = {
+    guard let i = arguments.firstIndex(of: "--scroll-test"), i + 1 < arguments.count else { return nil }
     return Int(arguments[i + 1])
 }()
 // --diag prints scroll geometry after the viewport is real, then exits.
@@ -1832,6 +1866,12 @@ MainActor.assumeIsolated {
 // applyPageLoaded/recomputeMatches would never run and pages would appear to
 // load but never surface. Invert the ownership: libdispatch owns the thread and
 // GTK is pumped from a main-queue timer, so both event systems make progress.
+let settleTimer: @convention(c) (gpointer?) -> gboolean = { _ in
+    MainActor.assumeIsolated { app?.settleTick() }
+    return 1
+}
+g_timeout_add(50, settleTimer, nil)
+
 let gtkPump = DispatchSource.makeTimerSource(queue: .main)
 gtkPump.schedule(deadline: .now(), repeating: .milliseconds(8), leeway: .milliseconds(2))
 gtkPump.setEventHandler {
@@ -1881,6 +1921,37 @@ if exportArg != nil {
         }
     }
     g_timeout_add(70, run, nil)
+}
+
+if scrollTestArg != nil {
+    let tick: @convention(c) (gpointer?) -> gboolean = { _ in
+        MainActor.assumeIsolated {
+            guard let app, app.viewportHeight > 0, let store = app.store else { return 1 }
+            let span = app.visibleRowCount(height: app.viewportHeight) + 1
+            let jumps = scrollTestArg ?? 0
+            if step < jumps {
+                seed = (seed &* 1103515245 &+ 12345) & 0x7fffffff
+                let target = seed % max(1, store.totalRowCount - span)
+                app.firstRow = target
+                gtk_adjustment_set_value(app.vadj, Double(target))
+                app.redraw()
+                print("jump \(step + 1)/\(jumps) -> row \(target)")
+            } else {
+                // Do NOT request pages here -- let the settle timer do it, so
+                // this measures the real path.
+                let upper = min(app.firstRow + span, store.totalRowCount)
+                let present = (app.firstRow..<upper).filter { store.row(at: $0) != nil }.count
+                let settled = (step - jumps) * 150
+                print("settled +\(settled)ms  row=\(app.firstRow)  present=\(present)/\(upper - app.firstRow)"
+                      + "  loadedPages=\(store.loadedRowRanges().count)")
+                if present == upper - app.firstRow || settled > 25000 { exit(0) }
+            }
+            fflush(stdout)
+            step += 1
+            return 1
+        }
+    }
+    g_timeout_add(150, tick, nil)
 }
 
 if watchArg != nil {

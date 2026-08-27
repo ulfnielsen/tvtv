@@ -309,6 +309,13 @@ display at all, `gtk_init` fails, so CI needs Xvfb or a compositor.
 - **Query errors are vague.** duckdb-swift reports most failures as
   `connectionQueryError(reason: nil)` with no detail, so the message echoes the
   offending SQL because that is the only useful context available.
+- **Page loads are FIFO and never cancelled**, so the front end must not
+  request them from the draw. Doing so queues a page for every position
+  scrolled through, and the page you actually stop on ends up behind all of
+  them — 20 quick jumps put the settled page 3 seconds away, and enough
+  scrolling puts it tens of seconds away. `settleTick` requests only the range
+  that has held still for ~150ms, which drops that to ~300ms and loads no
+  wasted pages at all.
 - **Deep paging cost.** `RowStore` applies LIMIT/OFFSET in an inner query so
   the `::VARCHAR` casts only run over the page's own rows; with the casts
   outside, DuckDB evaluated them for every skipped row too (measured 1.106s vs
