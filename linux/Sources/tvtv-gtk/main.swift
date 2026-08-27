@@ -207,7 +207,10 @@ final class App {
     /// Title carries the dirty marker, as the macOS window does.
     func updateTitle() {
         guard let window else { return }
-        let name = fileURL?.lastPathComponent ?? "synthetic"
+        guard let name = fileURL?.lastPathComponent ?? (store == nil ? nil : "synthetic") else {
+            gtk_window_set_title(gtkCast(window, to: GtkWindow.self), "TVTV")
+            return
+        }
         let rows = store?.totalRowCount ?? 0
         let dirty = coordinator.isDirty ? " \u{2022} edited" : ""
         gtk_window_set_title(gtkCast(window, to: GtkWindow.self),
@@ -263,7 +266,12 @@ final class App {
     /// upper - page_size), so a stale page_size lets the user scroll past the
     /// end vertically and past the content horizontally.
     func syncAdjustments() {
-        guard let store, let layout, viewportHeight > 0 else { return }
+        guard let store, let layout, viewportHeight > 0 else {
+            // No file open: there is nothing to scroll in either direction.
+            setVisible(vScrollbar, false)
+            setVisible(hScrollbar, false)
+            return
+        }
         let rows = Double(visibleRowCount(height: viewportHeight))
         gtk_adjustment_set_upper(vadj, Double(store.totalRowCount))
         gtk_adjustment_set_page_size(vadj, rows)
@@ -1621,7 +1629,11 @@ if let filePath {
             Data("tvtv-gtk: \(error.localizedDescription)\n".utf8))
         exit(1)
     }
-} else {
+} else if arguments.contains("--demo") {
+    // A synthetic 100M-row fixture for paging tests. This used to be what you
+    // got with NO argument, which meant launching the app bare opened the
+    // slowest table it can produce -- a computed range() view re-evaluates its
+    // string concatenation for every row an OFFSET skips.
     try conn.execute("""
         CREATE VIEW data AS
         SELECT i AS id, ('row_' || i) AS label,
@@ -1631,23 +1643,33 @@ if let filePath {
         """)
 }
 
-let schema = try conn.query("SELECT * FROM data LIMIT 0")
-let columnInfos: [ColumnInfo] = (0..<Int(schema.columnCount)).map { index in
-    ColumnInfo(name: schema.columnName(at: DBInt(index)),
-               sourceIndex: index,
-               type: ColumnInfo.sqlTypeName(for: schema[DBInt(index)].underlyingDatabaseType))
-}
+let hasInitialView = filePath != nil || arguments.contains("--demo")
+let schema = hasInitialView
+    ? try conn.query("SELECT * FROM data LIMIT 0")
+    : nil
+let columnInfos: [ColumnInfo] = schema.map { result in
+    (0..<Int(result.columnCount)).map { index in
+        ColumnInfo(name: result.columnName(at: DBInt(index)),
+                   sourceIndex: index,
+                   type: ColumnInfo.sqlTypeName(for: result[DBInt(index)].underlyingDatabaseType))
+    }
+} ?? []
 
 MainActor.assumeIsolated {
     let coordinator = DataGridCoordinator(connection: conn)
-    coordinator.switchTo(view: "data", columns: columnInfos)
+    if hasInitialView {
+        coordinator.switchTo(view: "data", columns: columnInfos)
+    }
     app = App(coordinator: coordinator, connection: conn)
     app.attachHooks()
     if let sortArg {
         coordinator.toggleSort(columnSourceIndex: sortArg.index)      // -> ASC
         if sortArg.descending { coordinator.toggleSort(columnSourceIndex: sortArg.index) }
     }
-    print("rows: \(coordinator.totalRowCount)  columns: \(columnInfos.map(\.name).joined(separator: ", "))")
+    if hasInitialView {
+        print("rows: \(coordinator.totalRowCount)  "
+              + "columns: \(columnInfos.map(\.name).joined(separator: ", "))")
+    }
 
     gtk_init()
 
@@ -1858,6 +1880,17 @@ MainActor.assumeIsolated {
     connect(UnsafeMutableRawPointer(gtkWidget(window)), "close-request",
             unsafeBitCast(onClose, to: GCallback.self))
     gtk_window_present(gtkCast(window, to: GtkWindow.self))
+    if !hasInitialView {
+        // Nothing to show: ask for a file rather than opening a blank window.
+        // Deferred one turn -- presenting a dialog before the window is mapped
+        // does nothing.
+        gtk_label_set_text(OpaquePointer(gtkWidget(status)), "no file open")
+        let openOnce: @convention(c) (gpointer?) -> gboolean = { _ in
+            MainActor.assumeIsolated { presentOpen() }
+            return 0
+        }
+        g_timeout_add(150, openOnce, nil)
+    }
 }
 
 // IMPORTANT: DataGridCoordinator hops to the main actor with

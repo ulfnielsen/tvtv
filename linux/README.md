@@ -147,7 +147,8 @@ drew 25 rows this frame (max 25) at firstRow=70762694
 the row count.
 
 ```sh
-tvtv-gtk                          # 100M synthetic rows
+tvtv-gtk                          # no file: opens a file chooser
+tvtv-gtk --demo                   # 100M synthetic rows (paging fixture)
 tvtv-gtk <file.parquet|.csv>      # a real file
 tvtv-gtk <file> --sort 3:desc     # apply a sort at startup
 tvtv-gtk <file> --search note_42  # seed the search box
@@ -298,6 +299,9 @@ display at all, `gtk_init` fails, so CI needs Xvfb or a compositor.
 
 - **QuickLook has no Linux analog.** A GNOME thumbnailer is the nearest thing
   and is a genuinely separate piece of work.
+- **Launching with no file** shows an empty window and opens a chooser. The
+  100M synthetic table is now behind `--demo`; it used to be what a bare launch
+  gave you, which meant the app opened the slowest table it can produce.
 - **The file dialogs are unexercised.** Save As, Ctrl+E export and Ctrl+O attach
   all open a `GtkFileDialog`, which cannot be scripted headlessly. The writes
   and the attach beneath them are covered by `--save-to` / `--export-csv` /
