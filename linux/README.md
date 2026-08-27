@@ -208,7 +208,11 @@ approximating them:
   The sort glyph is a neutral "≡" until that column is the sort column, then a
   filled accent triangle; the filter glyph is a funnel, filled when the column
   has exclusions. Those helpers now live in the Linux shim, copied verbatim.
-- **Labels are `name (TYPE)`** — name in the label colour, type secondary.
+- **Labels are `name TYPE`** — the name bold in the label colour so it is what
+  you scan for, the type smaller and secondary. The type is dropped entirely
+  when it will not fit whole, rather than truncated to `VAR…`.
+- **Hovering a column edge shows the resize cursor**, so the 5pt drag zone
+  (`GridTableHeaderView.resizeHitZone`) is discoverable at all.
 - **A `.null` cell draws blank**, not a "NULL" literal — `RowContentView`'s
   documented choice. (The `tvtv-linux` CLI still prints NULL, where a blank
   would be ambiguous against an empty string.)

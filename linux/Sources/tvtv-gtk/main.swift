@@ -103,6 +103,7 @@ final class App {
     var pendingRange: Range<Int>?
     var settledRange: Range<Int>?
     var stableTicks = 0
+    var showingResizeCursor = false
 
     /// Make sure EVERY page the viewport spans is requested, not just the one
     /// holding the first row. A viewport straddling a page boundary otherwise
@@ -510,7 +511,11 @@ let drawFunc: @convention(c) (UnsafeMutablePointer<GtkDrawingArea>?, OpaquePoint
         let indicator = app.sortIndicator
         let filtered = app.coordinator.headerView?.filteredColumns ?? []
         let searched = app.coordinator.headerView?.searchedColumns ?? []
-        let headerFont = pango_font_description_from_string("Sans 9")
+        // The column NAME is the thing you scan for, so it carries the weight;
+        // the type is supporting detail.
+        let nameFont = pango_font_description_from_string("Sans Bold 10")
+        let typeFont = pango_font_description_from_string("Sans 8")
+        let labelY = (headerHeight - 16) / 2
         let glyphTop = (headerHeight - 11) / 2
         for display in visibleColumns {
             let source = columns.sourceIndex(displayIndex: display)
@@ -533,23 +538,34 @@ let drawFunc: @convention(c) (UnsafeMutablePointer<GtkDrawingArea>?, OpaquePoint
                                     width: filterZone - 4, height: 11)
             drawFilterGlyph(cr, filterRect, active: filtered.contains(source))
 
-            // "name (TYPE)" -- name in the label colour, type secondary.
-            pango_layout_set_font_description(text, headerFont)
+            // "name (TYPE)" -- the name bold in the label colour, the type
+            // smaller and secondary.
             let labelX = cellX + gutter + labelGap
             let available = cellW - gutter - labelGap - 4
+            pango_layout_set_font_description(text, nameFont)
             setColor(cr, cLabel.0, cLabel.1, cLabel.2)
-            showText(cr, text, names[source], labelX, 4, available)
+            showText(cr, text, names[source], labelX, labelY, available)
             if source < types.count, !types[source].isEmpty {
                 var nameWidth: Int32 = 0
                 pango_layout_set_text(text, names[source], -1)
                 pango_layout_get_pixel_size(text, &nameWidth, nil)
-                setColor(cr, cSecondary.0, cSecondary.1, cSecondary.2)
-                showText(cr, text, " (\(types[source]))",
-                         labelX + Double(nameWidth), 4, available - Double(nameWidth))
+                let typeX = labelX + Double(nameWidth) + 5
+                let typeRoom = available - Double(nameWidth) - 5
+                pango_layout_set_font_description(text, typeFont)
+                // Only show the type if it fits WHOLE: a truncated "VAR…" is
+                // noise, and the name is what matters in a narrow column.
+                var typeWidth: Int32 = 0
+                pango_layout_set_text(text, types[source], -1)
+                pango_layout_get_pixel_size(text, &typeWidth, nil)
+                if Double(typeWidth) <= typeRoom {
+                    setColor(cr, cSecondary.0, cSecondary.1, cSecondary.2)
+                    showText(cr, text, types[source], typeX, labelY + 2, typeRoom)
+                }
             }
             pango_layout_set_font_description(text, font)
         }
-        pango_font_description_free(headerFont)
+        pango_font_description_free(nameFont)
+        pango_font_description_free(typeFont)
 
         // Minimap: scroll-position overview, bottom-right. The geometry is
         // MinimapOverlayView's, copied verbatim into the shim and under test.
@@ -1419,6 +1435,18 @@ let onAreaResize: @convention(c) (UnsafeMutablePointer<GtkDrawingArea>?, Int32, 
     }
 }
 
+/// Hovering a column edge in the header shows the resize cursor -- without it
+/// the 5pt drag zone is invisible and the feature may as well not exist.
+let onMotion: @convention(c) (OpaquePointer?, Double, Double, gpointer?) -> Void = { _, x, y, _ in
+    MainActor.assumeIsolated {
+        guard let app, let area = app.area else { return }
+        let overEdge = y < headerHeight && columnEdge(at: x) != nil
+        guard overEdge != app.showingResizeCursor else { return }
+        app.showingResizeCursor = overEdge
+        gtk_widget_set_cursor_from_name(gtkWidget(area), overEdge ? "col-resize" : nil)
+    }
+}
+
 let onVValue: @convention(c) (UnsafeMutablePointer<GtkAdjustment>?, gpointer?) -> Void = { adj, _ in
     MainActor.assumeIsolated {
         app?.firstRow = Int(gtk_adjustment_get_value(adj))
@@ -1700,6 +1728,10 @@ MainActor.assumeIsolated {
     connect(click, "pressed", unsafeBitCast(onPressed, to: GCallback.self))
     connect(click, "released", unsafeBitCast(onReleased, to: GCallback.self))
     gtk_widget_add_controller(gtkWidget(area), asController(click))
+
+    let motion = gtk_event_controller_motion_new()
+    connect(motion, "motion", unsafeBitCast(onMotion, to: GCallback.self))
+    gtk_widget_add_controller(gtkWidget(area), asController(motion))
 
     let secondary = gtk_gesture_click_new()
     gtk_gesture_single_set_button(secondary, 3)          // GDK_BUTTON_SECONDARY
@@ -2048,6 +2080,22 @@ if wantsDiag {
                 } while !missing.isEmpty && waited < 600
                 print("at row \(atArg): rows present=\(span - missing.count)/\(span)"
                       + "  missing=\(missing.count)")
+            }
+            if let columns = app.layout {
+                // Where the resize zones are, versus the drawn column edges.
+                var report: [String] = []
+                for display in 0..<columns.columnCount {
+                    let edge = Double(columns.xPosition(displayIndex: display)
+                                      + columns.displayWidths[display]) - app.scrollX
+                    let hit = columnEdge(at: edge)
+                    let hitInside = columnEdge(at: edge - 2)
+                    let miss = columnEdge(at: edge - 20)
+                    report.append("col\(display) edge@\(Int(edge))"
+                                  + " hit=\(hit.map(String.init) ?? "-")"
+                                  + " hit-2=\(hitInside.map(String.init) ?? "-")"
+                                  + " miss-20=\(miss.map(String.init) ?? "-")")
+                }
+                print("resize zones: " + report.joined(separator: " | "))
             }
             print("viewport: \(Int(app.viewportWidth))x\(Int(app.viewportHeight))"
                   + "  visibleRows=\(app.visibleRowCount(height: app.viewportHeight))")
