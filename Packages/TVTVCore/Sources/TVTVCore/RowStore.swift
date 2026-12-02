@@ -1,20 +1,6 @@
 import DuckDB
 import Foundation
 
-/// A single grid cell value.
-///
-/// The page-fetch query enumerates every column cast `::VARCHAR`
-/// (`SELECT "c1"::VARCHAR, "c2"::VARCHAR, … FROM "<view>" … LIMIT … OFFSET
-/// …`). DuckDB does the type→string formatting itself, so every cell
-/// RowStore ever produces is either a formatted string or SQL NULL — there
-/// is no richer typed value to preserve at this layer. Kept intentionally
-/// minimal (YAGNI); a richer case can be added later if a real consumer
-/// needs one.
-public enum Cell: Equatable {
-    case null
-    case text(String)
-}
-
 /// Optional query refinement threaded through to `RowStore`'s count and page
 /// SQL. Both fields are pre-built, already-escaped SQL fragments — the
 /// caller owns escaping/validation; `RowStore` only concatenates them into
@@ -49,7 +35,7 @@ public struct QuerySpec: Equatable, Sendable {
 /// Page loads run off the caller's thread and report completion via
 /// `onPageLoaded`, which fires on a background queue — callers that need to
 /// touch UI state should hop to the main thread themselves.
-public final class RowStore: @unchecked Sendable {
+public final class RowStore: GridRowSource, @unchecked Sendable {
 
     private let connection: Connection
     private let view: String

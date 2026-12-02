@@ -2,7 +2,7 @@ import Cocoa
 import Quartz
 import TVTVCore
 
-/// A read-only Quick Look preview using the same file readers as the app.
+/// A read-only Quick Look preview using the same file readers and grid as TVTV.
 final class PreviewViewController: NSViewController, QLPreviewingController {
     private static let rowCap = 200
     private var latestRequest: UUID?
@@ -26,7 +26,7 @@ final class PreviewViewController: NSViewController, QLPreviewingController {
                 if let self, self.latestRequest == request {
                     switch result {
                     case .success(let preview):
-                        self.present(PreviewTableView(preview: preview))
+                        self.present(Self.previewView(preview))
                     case .failure(let error):
                         self.present(Self.errorView(message: error.localizedDescription))
                     }
@@ -58,6 +58,38 @@ final class PreviewViewController: NSViewController, QLPreviewingController {
         ])
     }
 
+    private static func previewView(_ preview: FilePreview) -> NSView {
+        let source = PreviewRows(preview)
+        let layout = ColumnLayout(columnNames: source.columns)
+        let grid = GridTableView(rowStore: source, columnLayout: layout, showsMinimap: false)
+        let header = GridTableHeaderView(columnLayout: layout, columnNames: source.columns,
+                                         columnTypes: preview.columns.map(\.type), allowsColumnInteraction: false)
+        let container = GridContainerView()
+        container.install(header: header, grid: grid)
+        container.translatesAutoresizingMaskIntoConstraints = false
+
+        let count = preview.truncated ? "Showing \(preview.rows.count) of \(preview.totalRowCount)" : "\(preview.totalRowCount)"
+        let footer = NSTextField(labelWithString: "\(count) rows · \(preview.columns.count) columns")
+        footer.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        footer.textColor = .secondaryLabelColor
+        footer.lineBreakMode = .byTruncatingTail
+        footer.translatesAutoresizingMaskIntoConstraints = false
+
+        let content = NSView()
+        content.addSubview(container)
+        content.addSubview(footer)
+        NSLayoutConstraint.activate([
+            container.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            container.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            container.topAnchor.constraint(equalTo: content.topAnchor),
+            container.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -6),
+            footer.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
+            footer.trailingAnchor.constraint(lessThanOrEqualTo: content.trailingAnchor, constant: -12),
+            footer.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -7),
+        ])
+        return content
+    }
+
     private static func errorView(message: String) -> NSScrollView {
         let scroll = NSTextView.scrollableTextView()
         guard let text = scroll.documentView as? NSTextView else { return scroll }
@@ -70,77 +102,23 @@ final class PreviewViewController: NSViewController, QLPreviewingController {
     }
 }
 
-private final class PreviewTableView: NSView, NSTableViewDataSource, NSTableViewDelegate {
-    private let rows: [[String?]]
+/// Quick Look has already loaded a prefix. Its grid must not advertise rows
+/// that are only counted in the footer and cannot actually be fetched.
+private final class PreviewRows: GridRowSource {
+    let columns: [String]
+    private let cells: [[Cell]]
+    var totalRowCount: Int { cells.count }
 
-    init(preview: FilePreview) {
-        rows = preview.rows
-        super.init(frame: .zero)
-
-        let table = NSTableView()
-        table.headerView = NSTableHeaderView(frame: NSRect(x: 0, y: 0, width: 1, height: 28))
-        table.rowHeight = 23
-        table.usesAlternatingRowBackgroundColors = true
-        table.columnAutoresizingStyle = .noColumnAutoresizing
-        table.allowsColumnReordering = false
-        table.dataSource = self
-        table.delegate = self
-        for (index, field) in preview.columns.enumerated() {
-            let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(String(index)))
-            let title = "\(field.name)  ·  \(field.type)"
-            column.title = title
-            column.headerToolTip = title
-            column.headerCell.lineBreakMode = .byTruncatingMiddle
-            column.minWidth = 80
-            column.maxWidth = 360
-            let font = column.headerCell.font ?? NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
-            let textWidth = String(title.prefix(120)).size(withAttributes: [.font: font]).width
-            column.width = min(column.maxWidth, max(140, ceil(textWidth) + 24))
-            table.addTableColumn(column)
-        }
-
-        let scroll = NSScrollView()
-        scroll.documentView = table
-        scroll.hasVerticalScroller = true
-        scroll.hasHorizontalScroller = true
-        scroll.autohidesScrollers = true
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(scroll)
-
-        let count = preview.truncated ? "Showing \(rows.count) of \(preview.totalRowCount)" : "\(preview.totalRowCount)"
-        let footer = NSTextField(labelWithString: "\(count) rows · \(preview.columns.count) columns")
-        footer.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-        footer.textColor = .secondaryLabelColor
-        footer.lineBreakMode = .byTruncatingTail
-        footer.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(footer)
-
-        NSLayoutConstraint.activate([
-            scroll.leadingAnchor.constraint(equalTo: leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: trailingAnchor),
-            scroll.topAnchor.constraint(equalTo: topAnchor),
-            scroll.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -6),
-            footer.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            footer.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -12),
-            footer.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -7),
-        ])
+    init(_ preview: FilePreview) {
+        columns = preview.columns.map(\.name)
+        cells = preview.rows.map { $0.map { $0.map(Cell.text) ?? .null } }
     }
 
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError("PreviewTableView is created programmatically") }
+    func row(at index: Int) -> [Cell]? {
+        cells.indices.contains(index) ? cells[index] : nil
+    }
 
-    func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
-
-    func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { false }
-
-    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard let tableColumn, let index = Int(tableColumn.identifier.rawValue) else { return nil }
-        let cell = (tableView.makeView(withIdentifier: tableColumn.identifier, owner: self) as? NSTextField)
-            ?? NSTextField(labelWithString: "")
-        cell.identifier = tableColumn.identifier
-        cell.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-        cell.lineBreakMode = .byTruncatingTail
-        cell.stringValue = rows[row][index] ?? ""
-        return cell
+    func rows(at indexes: IndexSet) -> [[Cell]] {
+        indexes.compactMap { row(at: $0) }
     }
 }

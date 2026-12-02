@@ -17,7 +17,7 @@ import TVTVCore
 }
 
 @MainActor func descendants<T: NSView>(of type: T.Type, in view: NSView) -> [T] {
-    (view as? T).map { [$0] } ?? view.subviews.flatMap { descendants(of: type, in: $0) }
+    ((view as? T).map { [$0] } ?? []) + view.subviews.flatMap { descendants(of: type, in: $0) }
 }
 
 @MainActor func testQuickLookPreview() {
@@ -42,33 +42,50 @@ import TVTVCore
         root.layoutSubtreeIfNeeded()
     }
 
+    func sharedGrid() -> GridTableView {
+        let grids = descendants(of: GridTableView.self, in: root)
+        check(grids.count == 1, "Finder must use the same GridTableView as the app")
+        return grids[0]
+    }
+
     func tableView() -> NSTableView {
-        let tables = descendants(of: NSTableView.self, in: root)
+        let tables = descendants(of: NSTableView.self, in: sharedGrid())
         check(tables.count == 1, "Expected a native NSTableView in the preview")
         return tables[0]
     }
 
     load("wide.csv")
+    let grid = sharedGrid()
     let table = tableView()
-    guard let header = table.headerView, let scroll = table.enclosingScrollView else {
-        preconditionFailure("Expected native header and scroll view")
+    guard let header = descendants(of: GridTableHeaderView.self, in: root).first,
+          let scroll = table.enclosingScrollView else {
+        preconditionFailure("Expected shared grid header and scroll view")
     }
-    check(table.numberOfRows == 200 && table.numberOfColumns == 9, "Cap or fixture columns were lost")
+    check(table.numberOfRows == 200 && grid.columnLayout.columnCount == 9, "Cap or fixture columns were lost")
     check(header.window === window && scroll.hasVerticalScroller && scroll.hasHorizontalScroller,
-          "Native header or scroll axes are missing")
-    check(table.tableColumns[0].title.contains("row") && table.tableColumns[0].title.contains("BIGINT"),
-          "Header must show name and type")
-    check(table.tableColumns.allSatisfy { $0.width < root.bounds.width }, "Wide headers must not expand past the viewport")
-    check(table.tableColumns.last?.headerCell.lineBreakMode == .byTruncatingMiddle
-        && table.tableColumns.last?.headerToolTip?.hasSuffix("VARCHAR") == true,
-        "A truncated header must keep its full name and type available")
-    let firstCell = table.view(atColumn: 0, row: 0, makeIfNecessary: true) as? NSTextField
-    let nullCell = table.view(atColumn: 1, row: 0, makeIfNecessary: true) as? NSTextField
-    let longCell = table.view(atColumn: 2, row: 0, makeIfNecessary: true) as? NSTextField
-    check(firstCell?.stringValue == "0" && firstCell?.isEditable == false && nullCell?.stringValue == "",
-          "Values and NULL must be displayed read-only")
-    check(longCell?.stringValue.hasPrefix("<&>") == true && longCell?.lineBreakMode == .byTruncatingTail,
-          "Long values must remain literal text and truncate within their cells")
+          "Shared header or scroll axes are missing")
+    check(!grid.editingEnabled && !header.allowsColumnInteraction, "Preview exposed app-only controls")
+    check(descendants(of: MinimapOverlayView.self, in: grid).isEmpty, "Preview must not install the app's minimap")
+    let defaultGrid = GridTableView(rowStore: EmptyRows(), columnLayout: grid.columnLayout)
+    check(descendants(of: MinimapOverlayView.self, in: defaultGrid).count == 1,
+          "The main grid must still install its minimap by default")
+    check(GridTableHeaderView(columnLayout: grid.columnLayout).allowsColumnInteraction,
+          "The app's default header must remain interactive")
+    var headerActions = 0
+    header.onColumnTapped = { _ in headerActions += 1 }
+    header.onColumnFilterRequested = { _, _ in headerActions += 1 }
+    for (eventType, offsetX) in [(NSEvent.EventType.leftMouseDown, 10), (.rightMouseDown, 45)] {
+        let event = NSEvent.mouseEvent(with: eventType, location: header.convert(NSPoint(x: offsetX, y: 12), to: nil),
+                                       modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                                       context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+        if eventType == .leftMouseDown { header.mouseDown(with: event) } else { header.rightMouseDown(with: event) }
+    }
+    check(headerActions == 0, "Preview header fired a sort or filter action")
+    grid.selectRows(IndexSet(integer: 0))
+    check(grid.copyText(includeHeader: true)?.hasPrefix("row\tname\tcolumn_0") == true,
+          "Shared grid did not receive the source columns")
+    check(grid.copyText(includeHeader: false)?.hasPrefix("0\t\t<&>") == true,
+          "Shared grid did not receive literal values and blank NULLs")
 
     let initialHeaderY = header.convert(.zero, to: nil).y
     let clip = scroll.contentView
@@ -76,9 +93,9 @@ import TVTVCore
     check(clip.bounds.minY > 0, "Rows did not scroll vertically")
     check(header.convert(.zero, to: nil).y == initialHeaderY, "Header moved vertically with the rows")
     let initialX = clip.bounds.minX
-    table.scrollColumnToVisible(table.numberOfColumns - 1)
+    grid.scrollToColumn(grid.columnLayout.columnCount - 1)
     waitFor("Header did not scroll horizontally in sync with the rows") {
-        clip.bounds.minX > initialX && abs(header.convert(.zero, to: nil).x - table.convert(.zero, to: nil).x) < 1
+        clip.bounds.minX > initialX && abs(header.bounds.minX - clip.bounds.minX) < 1
     }
     check(descendants(of: NSTextField.self, in: root).filter { $0.enclosingScrollView == nil }
         .map(\.stringValue) == ["Showing 200 of 250 rows · 9 columns"], "Missing footer or unexpected title bar")
@@ -86,8 +103,9 @@ import TVTVCore
 
     load("empty.duckdb")
     let empty = tableView()
-    check(empty.numberOfRows == 0 && empty.numberOfColumns == 1 && empty.headerView?.window === window,
-          "An empty result must keep its schema header")
+    check(empty.numberOfRows == 0 && sharedGrid().columnLayout.columnCount == 1
+        && descendants(of: GridTableHeaderView.self, in: root).first?.window === window,
+        "An empty result must keep its schema header")
     check(descendants(of: NSTextField.self, in: root).contains { $0.stringValue == "0 rows · 1 columns" },
           "Empty result is missing its count")
 
@@ -101,10 +119,11 @@ import TVTVCore
     request("slow.parquet")
     check(root.subviews.isEmpty, "A new request must clear the previous preview while loading")
     load("latest.vtx")
-    check(tableView().tableColumns[0].title.contains("latest"), "Newest result not installed")
+    sharedGrid().selectRows(IndexSet(integer: 0))
+    check(sharedGrid().copyText(includeHeader: true) == "latest\nread me", "Newest result not installed")
     FilePreview.releaseSlowRead.signal()
     waitFor("Superseded request did not complete") { completions["slow.parquet"] == 1 }
-    check(tableView().tableColumns[0].title.contains("latest"), "Late result replaced the newest one")
+    check(sharedGrid().copyText(includeHeader: true) == "latest\nread me", "Late result replaced the newest one")
     var discarded: PreviewViewController? = PreviewViewController()
     let wasReleased = { [weak discarded] in discarded == nil }
     request("discarded.tsv", on: discarded)
@@ -113,6 +132,13 @@ import TVTVCore
     waitFor("Released controller's request did not complete") { completions["discarded.tsv"] == 1 }
     check(completions.count == 6 && completions.values.allSatisfy { $0 == 1 }, "Expected one completion per request")
     print("PASS: main-thread completion, stale result suppression, completion after controller release")
+}
+
+private final class EmptyRows: GridRowSource {
+    let columns: [String] = []
+    let totalRowCount = 0
+    func row(at index: Int) -> [Cell]? { nil }
+    func rows(at indexes: IndexSet) -> [[Cell]] { [] }
 }
 
 MainActor.assumeIsolated { testQuickLookPreview() }

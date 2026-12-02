@@ -46,7 +46,7 @@ public final class GridTableView: NSView {
 
     // MARK: Dependencies
 
-    private let rowStore: RowStore
+    private let rowStore: any GridRowSource
 
     /// Column geometry. Re-assigning rebuilds the derived arrays and reloads.
     public var columnLayout: ColumnLayout {
@@ -106,9 +106,7 @@ public final class GridTableView: NSView {
     /// of the grid (NOT inside `scrollView` — an overlay sibling, so it
     /// doesn't scroll with the content it's summarizing). See
     /// `MinimapOverlayView`'s doc for the CALayer-backed shape.
-    private let minimapView = MinimapOverlayView(
-        frame: NSRect(origin: .zero, size: MinimapOverlayView.size)
-    )
+    private let minimapView: MinimapOverlayView?
 
     /// Pending minimap-update debounce work (cancel-and-reschedule), driven
     /// off scroll ticks at `minimapDebounce` (0.03 s).
@@ -130,9 +128,12 @@ public final class GridTableView: NSView {
 
     // MARK: Init
 
-    public init(rowStore: RowStore, columnLayout: ColumnLayout) {
+    public init(rowStore: any GridRowSource, columnLayout: ColumnLayout, showsMinimap: Bool = true) {
         self.rowStore = rowStore
         self.columnLayout = columnLayout
+        self.minimapView = showsMinimap
+            ? MinimapOverlayView(frame: NSRect(origin: .zero, size: MinimapOverlayView.size))
+            : nil
         super.init(frame: .zero)
         configure()
         rebuildColumnGeometry()
@@ -455,6 +456,21 @@ public final class GridTableView: NSView {
             scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
 
+        if let minimapView { configureMinimap(minimapView) }
+
+        // Observe scroll (clip-view bounds changes) to maintain the draw-window
+        // and report visible-range changes.
+        let clip = scrollView.contentView
+        clip.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(clipViewBoundsChanged(_:)),
+            name: NSView.boundsDidChangeNotification,
+            object: clip
+        )
+    }
+
+    private func configureMinimap(_ minimapView: MinimapOverlayView) {
         // Overlay, not a scrollView subview — floats above the grid, pinned
         // to the container's bottom-right corner (140x90, inset -24 on
         // trailing & bottom).
@@ -488,17 +504,6 @@ public final class GridTableView: NSView {
                 equalTo: bottomAnchor, constant: -MinimapOverlayView.containerMargin
             ),
         ])
-
-        // Observe scroll (clip-view bounds changes) to maintain the draw-window
-        // and report visible-range changes.
-        let clip = scrollView.contentView
-        clip.postsBoundsChangedNotifications = true
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(clipViewBoundsChanged(_:)),
-            name: NSView.boundsDidChangeNotification,
-            object: clip
-        )
     }
 
     private func subscribeToPageLoads() {
@@ -587,6 +592,7 @@ public final class GridTableView: NSView {
     /// Debounced (0.03 s, cancel-and-reschedule) push of the current viewport
     /// into the minimap.
     private func scheduleMinimapUpdate() {
+        guard minimapView != nil else { return }
         minimapDebounceItem?.cancel()
         let item = DispatchWorkItem { [weak self] in self?.updateMinimapNow() }
         minimapDebounceItem = item
@@ -599,6 +605,7 @@ public final class GridTableView: NSView {
     /// content size) or the content fits entirely on screen (nothing to
     /// scroll).
     private func updateMinimapNow() {
+        guard let minimapView else { return }
         guard let fraction = Self.minimapFraction(
             contentSize: tableView.bounds.size,
             visibleRect: scrollView.contentView.documentVisibleRect
