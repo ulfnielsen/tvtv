@@ -73,7 +73,7 @@ final class AppModel {
     var showGoToRow = false
 
     /// Extensions the open panel / drop flow accept.
-    static let openableExtensions = ["parquet", "csv", "tsv", "duckdb", "db", "json", "ndjson"]
+    nonisolated static var openableExtensions: [String] { DataSource.openableExtensions }
 
     /// CDISC metadata of the current file when it is Dataset-JSON — what
     /// `save`/`saveAs` re-serialize verbatim. `nil` for every other format.
@@ -187,7 +187,7 @@ final class AppModel {
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        panel.allowedContentTypes = Self.openableExtensions.compactMap {
+        panel.allowedContentTypes = DataSource.attachableExtensions.compactMap {
             UTType(filenameExtension: $0)
         }
         guard panel.runModal() == .OK, let url = panel.url else { return }
@@ -430,7 +430,7 @@ struct ContentView: View {
                     Button { model.attachFile() } label: {
                         Image(systemName: "plus.rectangle.on.folder")
                     }
-                    .help("Attach another file as a table")
+                    .help("Attach a Parquet, CSV, TSV, or Dataset-JSON file as a table")
                     Button { model.reload() } label: {
                         Image(systemName: "arrow.clockwise")
                     }
@@ -626,7 +626,7 @@ struct ContentView: View {
                 .foregroundStyle(.secondary)
             Text("Open a file to view it")
                 .font(.title2)
-            Text("Drag a .parquet, .csv, .tsv, .duckdb, or Dataset-JSON file here — or use File ▸ Open.")
+            Text("Drag a Parquet, CSV, TSV, DuckDB, Vortex, or Dataset-JSON file here — or use File ▸ Open.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
             Button("Open…") { model.openViaPanel() }

@@ -19,6 +19,25 @@ import TVTVCore
 /// reader (`VortexReader`) — DuckDB can't read Vortex natively — then paged
 /// like any other Parquet.
 enum DataSource {
+    private enum Format {
+        case parquet, delimited, duckdb, vortex, datasetJSON
+
+        var canAttach: Bool {
+            switch self {
+            case .parquet, .delimited, .datasetJSON: return true
+            case .duckdb, .vortex: return false
+            }
+        }
+    }
+
+    private static let formats: [String: Format] = [
+        "parquet": .parquet, "csv": .delimited, "tsv": .delimited,
+        "duckdb": .duckdb, "db": .duckdb, "vtx": .vortex, "vortex": .vortex,
+        "json": .datasetJSON, "ndjson": .datasetJSON,
+    ]
+
+    static let openableExtensions: [String] = formats.keys.sorted()
+    static let attachableExtensions: [String] = formats.filter { $0.value.canAttach }.keys.sorted()
 
     /// The result of opening a file: the view name to page over, its columns,
     /// and a friendly alias view named after the file (so the SQL editor can
@@ -69,27 +88,28 @@ enum DataSource {
     /// probe; the row pages load lazily via `RowStore`).
     static func open(url: URL, connection: Connection, replacingAlias: String? = nil) throws -> Opened {
         let ext = url.pathExtension.lowercased()
+        guard let format = formats[ext] else { throw OpenError.unsupportedExtension(ext) }
         let path = escapedLiteral(url.path)
         let source: String?
         var datasetJSON: DatasetJSON.Metadata?
         var tempParquetURL: URL?
         var warning: String?
 
-        switch ext {
-        case "parquet":
+        switch format {
+        case .parquet:
             source = "read_parquet('\(path)')"
-        case "csv", "tsv":
+        case .delimited:
             source = "read_csv('\(path)', auto_detect=true)"
-        case "duckdb", "db":
+        case .duckdb:
             source = nil
-        case "vtx", "vortex":
+        case .vortex:
             // DuckDB can't read Vortex natively, so transcode to a temporary
             // Parquet (via the Rust reader) and page over that — real types,
             // full paging. The temp file lives in the OS temp dir.
             let parquet = try VortexReader.convertToParquet(url)
             tempParquetURL = parquet
             source = "read_parquet('\(escapedLiteral(parquet.path))')"
-        case "json", "ndjson":
+        case .datasetJSON:
             // Dataset-JSON (CDISC). DuckDB's JSON extension reads the file,
             // but not its columns-metadata + positional row-arrays shape
             // directly — transcode to a temporary Parquet (same pattern as
@@ -105,8 +125,6 @@ enum DataSource {
             tempParquetURL = conversion.parquetURL
             warning = conversion.warning
             source = "read_parquet('\(escapedLiteral(conversion.parquetURL.path))')"
-        default:
-            throw OpenError.unsupportedExtension(ext)
         }
 
         var labels: [String: String] = [:]
@@ -114,7 +132,7 @@ enum DataSource {
             for column in datasetJSON.columns where !column.label.isEmpty {
                 labels[column.name] = column.label
             }
-        } else if ext == "parquet" {
+        } else if format == .parquet {
             labels = ParquetColumnLabels.read(from: url)
         }
         do {
@@ -151,13 +169,14 @@ enum DataSource {
     /// valid, available identifier).
     static func attach(url: URL, connection: Connection) throws -> String {
         let ext = url.pathExtension.lowercased()
+        guard let format = formats[ext] else { throw OpenError.unsupportedExtension(ext) }
         let path = escapedLiteral(url.path)
         let source: String
         var tempParquetURL: URL?
-        switch ext {
-        case "parquet": source = "read_parquet('\(path)')"
-        case "csv", "tsv": source = "read_csv('\(path)', auto_detect=true)"
-        case "json", "ndjson":
+        switch format {
+        case .parquet: source = "read_parquet('\(path)')"
+        case .delimited: source = "read_csv('\(path)', auto_detect=true)"
+        case .datasetJSON:
             // Dataset-JSON: transcode like `open` does. The temp parquet
             // lives as long as the attached view might be queried (the
             // session), so it is left to the OS temp-dir cleanup.
@@ -169,7 +188,7 @@ enum DataSource {
                 throw OpenError.underlying(
                     error.errorDescription ?? "Could not read Dataset-JSON file.")
             }
-        default: throw OpenError.unsupportedExtension(ext)
+        case .duckdb, .vortex: throw OpenError.unsupportedExtension(ext)
         }
         do {
             let name = try availableAlias(for: url, on: connection)

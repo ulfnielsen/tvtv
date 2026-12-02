@@ -468,12 +468,14 @@ final class DatasetJSONTests: XCTestCase {
 
     // MARK: - 7. App-level wiring
 
-    /// Both NSOpenPanels (Open, Attach) filter by this list — without these
-    /// entries the format would be Finder/drag-openable but invisible in the
-    /// panels (the existing Vortex trap).
-    func testOpenableExtensionsIncludeDatasetJSON() {
-        XCTAssertTrue(AppModel.openableExtensions.contains("json"))
-        XCTAssertTrue(AppModel.openableExtensions.contains("ndjson"))
+    @MainActor
+    func testOpenableExtensionsIncludeDatasetJSONAndVortex() {
+        XCTAssertTrue(Set(["json", "ndjson", "db", "vtx", "vortex"])
+            .isSubset(of: Set(AppModel.openableExtensions)))
+    }
+
+    func testAttachableExtensionsMatchAttachBackends() {
+        XCTAssertEqual(Set(DataSource.attachableExtensions), ["parquet", "csv", "tsv", "json", "ndjson"])
     }
 
     /// ⌘S on an opened Dataset-JSON must write through `DatasetJSON.write`

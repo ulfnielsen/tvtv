@@ -126,13 +126,12 @@ final class DataSourceTests: XCTestCase {
         XCTAssertEqual(try queryCount("SELECT id FROM data", connection: connection), 42)
     }
 
-    /// Path to the checked-in Vortex fixture (`data/bench/clinical_like.vtx`),
-    /// derived from this source file's location so it's machine-independent.
+    /// Small synthetic Vortex fixture shipped in every checkout.
     private var vortexFixtureURL: URL {
         URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()  // TVTVAppTests
             .deletingLastPathComponent()  // repo root
-            .appendingPathComponent("data/bench/clinical_like.vtx")
+            .appendingPathComponent("data/fixtures/synthetic-grid.vtx")
     }
 
     func testOpenVortexTranscodesToParquetAndPagesRows() throws {
@@ -143,9 +142,11 @@ final class DataSourceTests: XCTestCase {
         let connection = try database.connect()
 
         let opened = try DataSource.open(url: url, connection: connection)
+        let transcoded = try XCTUnwrap(opened.tempParquetURL)
+        defer { try? FileManager.default.removeItem(at: transcoded) }
 
         XCTAssertEqual(opened.viewName, "data")
-        XCTAssertEqual(opened.columns.count, 8)
+        XCTAssertEqual(opened.columns.map(\.name), ["id", "name"])
         let rowCount = try queryCount("SELECT count(*) FROM data", connection: connection)
         XCTAssertEqual(rowCount, 46)
     }
@@ -155,9 +156,10 @@ final class DataSourceTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), "missing: \(url.path)")
 
         let preview = try VortexReader.loadPreview(url: url, rowCap: 20)
-        XCTAssertEqual(preview.columns.count, 8)
+        XCTAssertEqual(preview.columns.map(\.name), ["id", "name"])
         XCTAssertEqual(preview.totalRowCount, 46)
         XCTAssertEqual(preview.rows.count, 20)     // capped
+        XCTAssertEqual(preview.rows.first?.first, "0")
         XCTAssertTrue(preview.truncated)
     }
 
