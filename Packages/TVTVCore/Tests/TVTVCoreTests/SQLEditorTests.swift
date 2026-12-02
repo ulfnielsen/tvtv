@@ -143,6 +143,19 @@ final class SQLEditorTests: XCTestCase {
         XCTAssertFalse(queryResultExists, "query_result should not exist after a failed CREATE")
     }
 
+    func testInvalidSQLRerunPreservesResult() async throws {
+        let coordinator = DataGridCoordinator(connection: connection)
+        coordinator.switchTo(view: "sql_fixture", columns: columns)
+        try await coordinator.runQuery("SELECT 42 AS answer")
+        do {
+            try await coordinator.runQuery("SELECT * FROM no_such_table")
+            XCTFail("expected invalid SQL to fail")
+        } catch is DataGridCoordinator.QueryError {}
+        XCTAssertTrue(coordinator.isQueryResult)
+        let result = try connection.query("SELECT answer FROM query_result")
+        XCTAssertEqual(result[0].cast(to: Int32.self)[0], 42)
+    }
+
     // MARK: - 4. A subsequent valid query after a failure still works
 
     func test_runQuery_succeedsAfterAPriorFailure() async throws {

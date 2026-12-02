@@ -31,7 +31,7 @@ final class AppModel {
 
     /// Alias view named after the current file (e.g. `clinical_like`), so the
     /// SQL editor can reference the current table by file name as well as by
-    /// `data`. `nil` when the file name sanitizes to `data`.
+    /// `data`. Nil until a file opens successfully.
     private(set) var currentTableAlias: String?
 
     /// True once a file has been opened and a view handed to the coordinator.
@@ -98,13 +98,8 @@ final class AppModel {
     /// resulting `data` view. Errors surface via `errorMessage`.
     func open(url: URL) {
         do {
-            // Drop the previous file's alias view so it doesn't linger pointing
-            // at the now-replaced `data` (the alias name is a sanitized
-            // identifier — letters/digits/`_` — so no escaping is needed).
-            if let old = currentTableAlias {
-                try? connection.execute("DROP VIEW IF EXISTS \"\(old)\"")
-            }
-            let opened = try DataSource.open(url: url, connection: connection)
+            let opened = try DataSource.open(url: url, connection: connection,
+                                             replacingAlias: currentTableAlias)
             coordinator.switchTo(view: opened.viewName, columns: opened.columns)
             // The previous open's temp parquet (if any) is now unreferenced.
             if let old = tempParquetURL {

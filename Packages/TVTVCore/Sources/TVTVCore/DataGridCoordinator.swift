@@ -189,7 +189,7 @@ public final class DataGridCoordinator {
 
     /// The fixed view name `runQuery` creates/switches the grid to: always a
     /// view literally named `query_result`.
-    public static let queryResultView = "query_result"
+    public nonisolated static let queryResultView = "query_result"
 
     // MARK: Dependencies
 
@@ -281,7 +281,7 @@ public final class DataGridCoordinator {
 
     /// Name of the materialized, mutable table the grid pages over while
     /// editing. Created lazily by `beginEditing()` from the opened file's view.
-    public static let editView = "data_edit"
+    public nonisolated static let editView = "data_edit"
 
     /// True once the grid has been switched to the mutable `editView` (cells
     /// are editable). Also drives `RowStore(includesRowID:)` in `rebuildStore`.
@@ -1041,39 +1041,24 @@ public final class DataGridCoordinator {
         }
     }
 
-    /// Run user-provided SQL as the grid's data source:
-    ///
-    /// 1. `DROP VIEW IF EXISTS "query_result"` — so a re-run (or a previously
-    ///    failed run) never trips a "view already exists" error.
-    /// 2. `CREATE OR REPLACE TEMP VIEW "query_result" AS <sql>` — `sql` is
-    ///    spliced in VERBATIM as the view body (it is a query, not a string
-    ///    literal, so it is never escaped/quoted).
-    /// 3. A `SELECT * FROM query_result LIMIT 0` schema probe (the same
-    ///    pattern `DataSource.columnInfos` uses for the `data` view) builds
-    ///    `[ColumnInfo]`.
-    /// 4. `switchTo(view: "query_result", columns:)` swaps the grid over.
-    ///
-    /// On any failure (bad SQL, unreadable schema), throws `QueryError` and
-    /// returns WITHOUT calling `switchTo` — the grid keeps showing whatever
-    /// view it showed before this call. The DROP-first step means a failed
-    /// `CREATE` never leaves a half-built `query_result` view lying around
-    /// either.
+    /// Replace the result and validate its schema before switching the grid.
+    /// A failed rerun rolls back to the previous query's view.
     public func runQuery(_ sql: String) async throws {
+        let columns: [ColumnInfo]
         do {
-            try connection.execute("DROP VIEW IF EXISTS \(Self.quoteIdentifier(Self.queryResultView))")
-            try connection.execute(
-                "CREATE OR REPLACE TEMP VIEW \(Self.quoteIdentifier(Self.queryResultView)) AS \(sql)")
+            try connection.execute("BEGIN TRANSACTION")
+            do {
+                try connection.execute(
+                    "CREATE OR REPLACE TEMP VIEW \(Self.quoteIdentifier(Self.queryResultView)) AS \(sql)")
+                columns = try columnInfos(forView: Self.queryResultView)
+                try connection.execute("COMMIT")
+            } catch {
+                try? connection.execute("ROLLBACK")
+                throw error
+            }
         } catch {
             throw QueryError.executionFailed("\(error)")
         }
-
-        let columns: [ColumnInfo]
-        do {
-            columns = try columnInfos(forView: Self.queryResultView)
-        } catch {
-            throw QueryError.executionFailed("Could not read result schema: \(error)")
-        }
-
         switchTo(view: Self.queryResultView, columns: columns)
     }
 

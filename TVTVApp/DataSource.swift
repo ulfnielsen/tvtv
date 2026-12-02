@@ -7,14 +7,13 @@ import TVTVCore
 ///
 /// The SQL templates used for each supported format:
 ///
-/// - parquet → `CREATE VIEW data AS SELECT * FROM read_parquet('<path>')`
-/// - csv/tsv → `CREATE VIEW data AS SELECT * FROM read_csv('<path>', auto_detect=true)`
+/// - parquet → `CREATE OR REPLACE VIEW data AS SELECT * FROM read_parquet('<path>')`
+/// - csv/tsv → `CREATE OR REPLACE VIEW data AS SELECT * FROM read_csv('<path>', auto_detect=true)`
 /// - .duckdb/.db → `ATTACH '<path>' AS <alias> (READ_ONLY)`, then expose the
 ///   first user table as `data`.
 ///
-/// `DROP VIEW IF EXISTS data` precedes each `CREATE VIEW` so a second open on the
-/// shared connection replaces the previous view (`CREATE VIEW` alone would fail
-/// on re-open; the drop keeps it usable across repeated opens).
+/// One catalog transaction replaces the file view and alias on each open.
+/// A failed replacement leaves the previous file and attached catalog intact.
 ///
 /// Vortex (`.vtx`/`.vortex`) is transcoded to a temporary Parquet via the Rust
 /// reader (`VortexReader`) — DuckDB can't read Vortex natively — then paged
@@ -24,8 +23,8 @@ enum DataSource {
     /// The result of opening a file: the view name to page over, its columns,
     /// and a friendly alias view named after the file (so the SQL editor can
     /// reference the current table by its file name, e.g. `SELECT * FROM
-    /// clinical_like`, in addition to the fixed `data`). `nil` if the file's
-    /// name sanitizes to `data` itself.
+    /// clinical_like`, in addition to the fixed `data`). The alias is distinct
+    /// from other session names, even when the file names match.
     struct Opened {
         let viewName: String
         let columns: [ColumnInfo]
@@ -62,44 +61,34 @@ enum DataSource {
     /// The fixed view name the app pages over.
     static let viewName = "data"
 
-    /// Catalog alias used for `.duckdb`/`.db` files ATTACHed onto the shared
-    /// connection. Named here (rather than only locally in
-    /// `attachDatabaseAsDataView`) so `open` can detach a stale attachment
-    /// before handling ANY new file, not just another `.duckdb`/`.db`.
+    /// Catalog alias used for the active `.duckdb`/`.db` file.
     private static let attachedDBAlias = "attached_db"
 
     /// Open `url` on `connection`, creating/replacing the `data` view and
     /// returning its columns. Runs synchronously (the SQL is DDL + a schema
     /// probe; the row pages load lazily via `RowStore`).
-    static func open(url: URL, connection: Connection) throws -> Opened {
+    static func open(url: URL, connection: Connection, replacingAlias: String? = nil) throws -> Opened {
         let ext = url.pathExtension.lowercased()
         let path = escapedLiteral(url.path)
-
-        // Detach any database attached by a previous `.duckdb`/`.db` open,
-        // regardless of what this file turns out to be — otherwise opening a
-        // `.duckdb` and then a `.parquet`/`.csv` leaves the old attachment
-        // lingering on the shared connection even though `data` no longer
-        // references it. Best-effort: a no-op if nothing is attached.
-        try? connection.execute("DETACH \(quotedIdentifier(attachedDBAlias))")
-
-        var datasetJSON: DatasetJSON.Metadata? = nil
-        var tempParquetURL: URL? = nil
-        var warning: String? = nil
+        let source: String?
+        var datasetJSON: DatasetJSON.Metadata?
+        var tempParquetURL: URL?
+        var warning: String?
 
         switch ext {
         case "parquet":
-            try createDataView(from: "read_parquet('\(path)')", connection: connection)
+            source = "read_parquet('\(path)')"
         case "csv", "tsv":
-            try createDataView(from: "read_csv('\(path)', auto_detect=true)", connection: connection)
+            source = "read_csv('\(path)', auto_detect=true)"
         case "duckdb", "db":
-            try attachDatabaseAsDataView(path: path, connection: connection)
+            source = nil
         case "vtx", "vortex":
             // DuckDB can't read Vortex natively, so transcode to a temporary
             // Parquet (via the Rust reader) and page over that — real types,
             // full paging. The temp file lives in the OS temp dir.
             let parquet = try VortexReader.convertToParquet(url)
             tempParquetURL = parquet
-            try createDataView(from: "read_parquet('\(escapedLiteral(parquet.path))')", connection: connection)
+            source = "read_parquet('\(escapedLiteral(parquet.path))')"
         case "json", "ndjson":
             // Dataset-JSON (CDISC). DuckDB's JSON extension reads the file,
             // but not its columns-metadata + positional row-arrays shape
@@ -115,16 +104,7 @@ enum DataSource {
             datasetJSON = conversion.metadata
             tempParquetURL = conversion.parquetURL
             warning = conversion.warning
-            do {
-                try createDataView(
-                    from: "read_parquet('\(escapedLiteral(conversion.parquetURL.path))')",
-                    connection: connection)
-            } catch {
-                // Don't strand the transcoded temp parquet when no view ends
-                // up referencing it.
-                try? FileManager.default.removeItem(at: conversion.parquetURL)
-                throw error
-            }
+            source = "read_parquet('\(escapedLiteral(conversion.parquetURL.path))')"
         default:
             throw OpenError.unsupportedExtension(ext)
         }
@@ -137,31 +117,43 @@ enum DataSource {
         } else if ext == "parquet" {
             labels = ParquetColumnLabels.read(from: url)
         }
-        let columns = try columnInfos(forView: viewName, connection: connection, labels: labels)
-
-        // Friendly alias view named after the file, so the SQL editor can say
-        // `SELECT * FROM clinical_like` as well as `FROM data`. Skip if the
-        // name sanitizes to `data` itself.
-        let alias = sanitizedViewName(url.deletingPathExtension().lastPathComponent)
-        var tableAlias: String? = nil
-        if alias != viewName {
-            try? connection.execute(
-                "CREATE OR REPLACE VIEW \(quotedIdentifier(alias)) AS SELECT * FROM \(quotedIdentifier(viewName))")
-            tableAlias = alias
+        do {
+            return try inCatalogTransaction(on: connection) {
+                if let replacingAlias {
+                    try connection.execute("DROP VIEW IF EXISTS \(quotedIdentifier(replacingAlias))")
+                }
+                let attachments = try connection.query(
+                    "SELECT 1 FROM duckdb_databases() WHERE database_name = '\(attachedDBAlias)'")
+                if attachments.rowCount > 0 {
+                    try connection.execute("DETACH \(quotedIdentifier(attachedDBAlias))")
+                }
+                if let source {
+                    try createDataView(from: source, connection: connection)
+                } else {
+                    try attachDatabaseAsDataView(path: path, connection: connection)
+                }
+                let columns = try columnInfos(forView: viewName, connection: connection, labels: labels)
+                let alias = try availableAlias(for: url, on: connection)
+                try connection.execute(
+                    "CREATE VIEW \(quotedIdentifier(alias)) AS SELECT * FROM \(quotedIdentifier(viewName))")
+                return Opened(viewName: viewName, columns: columns, tableAlias: alias,
+                              datasetJSON: datasetJSON, tempParquetURL: tempParquetURL, warning: warning)
+            }
+        } catch {
+            if let tempParquetURL { try? FileManager.default.removeItem(at: tempParquetURL) }
+            throw error
         }
-        return Opened(
-            viewName: viewName, columns: columns, tableAlias: tableAlias,
-            datasetJSON: datasetJSON, tempParquetURL: tempParquetURL, warning: warning)
     }
 
     /// Attach `url` as an ADDITIONAL named view (distinct from the main `data`
     /// view), so it can be referenced — e.g. joined — from the SQL editor.
     /// Returns the created view name (the file's base name, sanitized to a
-    /// valid identifier). Parquet/CSV/TSV only.
+    /// valid, available identifier).
     static func attach(url: URL, connection: Connection) throws -> String {
         let ext = url.pathExtension.lowercased()
         let path = escapedLiteral(url.path)
         let source: String
+        var tempParquetURL: URL?
         switch ext {
         case "parquet": source = "read_parquet('\(path)')"
         case "csv", "tsv": source = "read_csv('\(path)', auto_detect=true)"
@@ -171,6 +163,7 @@ enum DataSource {
             // session), so it is left to the OS temp-dir cleanup.
             do {
                 let conversion = try DatasetJSON.convertToParquet(url: url)
+                tempParquetURL = conversion.parquetURL
                 source = "read_parquet('\(escapedLiteral(conversion.parquetURL.path))')"
             } catch let error as DatasetJSON.ReadError {
                 throw OpenError.underlying(
@@ -178,14 +171,15 @@ enum DataSource {
             }
         default: throw OpenError.unsupportedExtension(ext)
         }
-        let name = sanitizedViewName(url.deletingPathExtension().lastPathComponent)
         do {
+            let name = try availableAlias(for: url, on: connection)
             try connection.execute(
-                "CREATE OR REPLACE VIEW \(quotedIdentifier(name)) AS SELECT * FROM \(source)")
+                "CREATE VIEW \(quotedIdentifier(name)) AS SELECT * FROM \(source)")
+            return name
         } catch {
+            if let tempParquetURL { try? FileManager.default.removeItem(at: tempParquetURL) }
             throw OpenError.underlying("Could not attach file: \(error)")
         }
-        return name
     }
 
     /// After a Dataset-JSON save, re-point `data` at a fresh parquet snapshot
@@ -223,23 +217,51 @@ enum DataSource {
         return s
     }
 
+    /// DuckDB identifiers fold ASCII letters even when quoted.
+    private static func identifierKey(_ name: String) -> String {
+        String(decoding: name.utf8.map { (65...90).contains($0) ? $0 + 32 : $0 }, as: UTF8.self)
+    }
+
+    private static func availableAlias(for url: URL, on connection: Connection) throws -> String {
+        let names = try connection.query("""
+            SELECT table_name FROM duckdb_tables()
+            UNION SELECT view_name FROM duckdb_views()
+            UNION SELECT database_name FROM duckdb_databases()
+            """)
+        let name = names[0].cast(to: String.self)
+        let used = Set((0..<names.rowCount).compactMap { name[$0].map(identifierKey) })
+            .union([viewName, attachedDBAlias, DataGridCoordinator.editView, DataGridCoordinator.queryResultView])
+        let base = sanitizedViewName(url.deletingPathExtension().lastPathComponent)
+        if !used.contains(identifierKey(base)) { return base }
+        var suffix = 2
+        while used.contains(identifierKey("\(base)_\(suffix)")) { suffix += 1 }
+        return "\(base)_\(suffix)"
+    }
+
     // MARK: - View creation
+
+    private static func inCatalogTransaction<T>(on connection: Connection, _ body: () throws -> T) throws -> T {
+        try connection.execute("BEGIN TRANSACTION")
+        do {
+            let result = try body()
+            try connection.execute("COMMIT")
+            return result
+        } catch {
+            try? connection.execute("ROLLBACK")
+            throw error
+        }
+    }
 
     private static func createDataView(from source: String, connection: Connection) throws {
         do {
-            try connection.execute("DROP VIEW IF EXISTS \(quotedIdentifier(viewName))")
             try connection.execute(
-                "CREATE VIEW \(quotedIdentifier(viewName)) AS SELECT * FROM \(source)")
+                "CREATE OR REPLACE VIEW \(quotedIdentifier(viewName)) AS SELECT * FROM \(source)")
         } catch {
             throw OpenError.underlying("Could not open file: \(error)")
         }
     }
 
-    /// ATTACH the database read-only, then point `data` at its first user table.
-    ///
-    /// The stale-attachment detach itself now happens once, up front, in
-    /// `open(url:connection:)` (so it also runs on a `.duckdb` → `.parquet`/
-    /// `.csv` switch) — this only attaches the new file.
+    /// Attach the database read-only and expose its first base table.
     private static func attachDatabaseAsDataView(path: String, connection: Connection) throws {
         do {
             try connection.execute("ATTACH '\(path)' AS \(quotedIdentifier(attachedDBAlias)) (READ_ONLY)")
@@ -247,26 +269,11 @@ enum DataSource {
             throw OpenError.underlying("Could not attach database: \(error)")
         }
 
-        guard let table = try firstTableName(inCatalog: attachedDBAlias, connection: connection) else {
+        guard let table = try FilePreview.firstBaseTable(in: attachedDBAlias, connection: connection) else {
             throw OpenError.noTablesInDatabase
         }
-
-        do {
-            try connection.execute("DROP VIEW IF EXISTS \(quotedIdentifier(viewName))")
-            try connection.execute(
-                "CREATE VIEW \(quotedIdentifier(viewName)) AS SELECT * FROM "
-                + "\(quotedIdentifier(attachedDBAlias)).\(quotedIdentifier(table))")
-        } catch {
-            throw OpenError.underlying("Could not open table \"\(table)\": \(error)")
-        }
-    }
-
-    private static func firstTableName(inCatalog catalog: String, connection: Connection) throws -> String? {
-        let sql = "SELECT table_name FROM information_schema.tables "
-            + "WHERE table_catalog = '\(escapedLiteral(catalog))' "
-            + "ORDER BY table_name LIMIT 1"
-        guard let result = try? connection.query(sql), result.rowCount > 0 else { return nil }
-        return result[0].cast(to: String.self)[0]
+        let source = [attachedDBAlias, table.schema, table.name].map(quotedIdentifier).joined(separator: ".")
+        try createDataView(from: source, connection: connection)
     }
 
     // MARK: - Schema → ColumnInfo

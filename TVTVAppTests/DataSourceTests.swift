@@ -337,6 +337,101 @@ final class DataSourceTests: XCTestCase {
         XCTAssertFalse(names.contains("attached_db"), "attached_db should have been DETACHed, found in: \(names)")
     }
 
+    func testFailedReplacementKeepsDataAndAlias() throws {
+        let prior = tempDirectory.appendingPathComponent("prior.csv")
+        try "id,label\n11,prior\n".write(to: prior, atomically: true, encoding: .utf8)
+        let database = try Database(store: .inMemory)
+        let connection = try database.connect()
+        let opened = try DataSource.open(url: prior, connection: connection)
+        XCTAssertThrowsError(try DataSource.open(
+            url: tempDirectory.appendingPathComponent("missing.parquet"), connection: connection,
+            replacingAlias: opened.tableAlias))
+        XCTAssertEqual(try queryCount("SELECT id FROM data", connection: connection), 11)
+        XCTAssertEqual(try queryCount("SELECT id FROM prior", connection: connection), 11)
+    }
+
+    func testFailedOpenKeepsAttachedDuckDBAndItsAlias() throws {
+        let prior = tempDirectory.appendingPathComponent("prior.duckdb")
+        let empty = tempDirectory.appendingPathComponent("empty.duckdb")
+        try writeDuckDBFixture(at: prior, rowCount: 43)
+        func createEmpty() throws { _ = try Database(store: .file(at: empty)) }
+        try createEmpty()
+        let database = try Database(store: .inMemory)
+        let connection = try database.connect()
+        let opened = try DataSource.open(url: prior, connection: connection)
+        for bad in [tempDirectory.appendingPathComponent("missing.parquet"), empty] {
+            XCTAssertThrowsError(try DataSource.open(url: bad, connection: connection,
+                                                     replacingAlias: opened.tableAlias))
+            for view in ["data", "prior", "attached_db.main.t"] {
+                XCTAssertEqual(try queryCount("SELECT max(id) FROM \(view)", connection: connection), 42)
+            }
+        }
+    }
+
+    @MainActor
+    func testAppModelFailedOpenLeavesPriorAliasQueryable() async throws {
+        let prior = tempDirectory.appendingPathComponent("prior.csv")
+        try "id,label\n11,prior\n".write(to: prior, atomically: true, encoding: .utf8)
+        let model = AppModel()
+        model.open(url: prior)
+        model.open(url: tempDirectory.appendingPathComponent("missing.parquet"))
+        XCTAssertNotNil(model.errorMessage)
+        XCTAssertEqual(model.currentFileName, "prior.csv")
+        await model.runQuery("SELECT id FROM prior WHERE id = 11")
+        XCTAssertNil(model.queryErrorMessage)
+        XCTAssertEqual(model.coordinator.totalRowCount, 1)
+        model.reload()
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(model.currentTableAlias, "prior")
+    }
+
+    func testOpenAndPreviewUseQualifiedFirstBaseTable() throws {
+        let url = tempDirectory.appendingPathComponent("qualified.duckdb")
+        do {
+            let database = try Database(store: .file(at: url))
+            let connection = try database.connect()
+            try connection.execute(#"CREATE SCHEMA "user schema""#)
+            try connection.execute(#"CREATE TABLE "user schema".items AS SELECT 42::BIGINT AS id"#)
+            try connection.execute("CREATE VIEW a_view AS SELECT -1::BIGINT AS id")
+        }
+        let database = try Database(store: .inMemory)
+        let connection = try database.connect()
+        _ = try DataSource.open(url: url, connection: connection)
+        XCTAssertEqual(try queryCount("SELECT id FROM data", connection: connection), 42)
+        XCTAssertEqual(try FilePreview.load(url: url).rows, [["42"]])
+    }
+
+    @MainActor
+    func testAliasesDoNotReplaceAttachmentsOrInternalNames() async throws {
+        let attached = tempDirectory.appendingPathComponent("orders.csv")
+        let anotherDirectory = tempDirectory.appendingPathComponent("another")
+        try FileManager.default.createDirectory(at: anotherDirectory, withIntermediateDirectories: true)
+        let opened = anotherDirectory.appendingPathComponent("ORDERS.csv")
+        try "id,label\n11,attached\n".write(to: attached, atomically: true, encoding: .utf8)
+        try "id,label\n42,opened\n".write(to: opened, atomically: true, encoding: .utf8)
+        let database = try Database(store: .inMemory)
+        let connection = try database.connect()
+        XCTAssertEqual(try DataSource.attach(url: attached, connection: connection), "orders")
+        let replacement = try DataSource.open(url: opened, connection: connection)
+        XCTAssertEqual(replacement.tableAlias, "ORDERS_2")
+        XCTAssertEqual(try queryCount("SELECT id FROM orders", connection: connection), 11)
+        XCTAssertEqual(try queryCount("SELECT id FROM ORDERS_2", connection: connection), 42)
+
+        let dataEdit = tempDirectory.appendingPathComponent("DATA_EDIT.csv")
+        let queryResult = tempDirectory.appendingPathComponent("query_result.csv")
+        try "id,label\n14,attached\n".write(to: dataEdit, atomically: true, encoding: .utf8)
+        try "id,label\n15,opened\n".write(to: queryResult, atomically: true, encoding: .utf8)
+        XCTAssertEqual(try DataSource.attach(url: dataEdit, connection: connection), "DATA_EDIT_2")
+        XCTAssertEqual(try DataSource.open(url: queryResult, connection: connection).tableAlias, "query_result_2")
+        XCTAssertEqual(try queryCount("SELECT id FROM query_result_2", connection: connection), 15)
+        let coordinator = DataGridCoordinator(connection: connection)
+        try await coordinator.runQuery("SELECT id FROM query_result_2")
+        XCTAssertEqual(coordinator.totalRowCount, 1)
+        coordinator.switchTo(view: DataSource.viewName, columns: [ColumnInfo(name: "id", sourceIndex: 0),
+                                                              ColumnInfo(name: "label", sourceIndex: 1)])
+        XCTAssertTrue(coordinator.beginEditing())
+    }
+
     // MARK: - 5. Bad file -> error surfaced
 
     func testOpeningNonexistentParquetThrowsOpenError() throws {

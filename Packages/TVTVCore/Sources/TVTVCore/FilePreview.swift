@@ -64,15 +64,11 @@ public struct FilePreview: Sendable {
                 try connection.execute("CREATE VIEW data AS SELECT * FROM read_csv('\(path)', auto_detect=true)")
             case "duckdb", "db":
                 try connection.execute("ATTACH '\(path)' AS src (READ_ONLY)")
-                let tables = try connection.query(
-                    "SELECT table_name FROM information_schema.tables "
-                    + "WHERE table_catalog = 'src' ORDER BY table_name LIMIT 1")
-                guard tables.rowCount > 0,
-                      let table = tables[0].cast(to: String.self)[0] else {
+                guard let table = try firstBaseTable(in: "src", connection: connection) else {
                     throw PreviewError.noTablesInDatabase
                 }
-                let quoted = table.replacingOccurrences(of: "\"", with: "\"\"")
-                try connection.execute("CREATE VIEW data AS SELECT * FROM src.\"\(quoted)\"")
+                let qualified = ["src", table.schema, table.name].map(RowStore.quote).joined(separator: ".")
+                try connection.execute("CREATE VIEW data AS SELECT * FROM \(qualified)")
             default:
                 throw PreviewError.unsupportedExtension(ext)
             }
@@ -120,5 +116,20 @@ public struct FilePreview: Sendable {
             rows: rows,
             totalRowCount: totalRowCount,
             truncated: totalRowCount > rows.count)
+    }
+
+    /// Return the first base table in the catalog, including the schema needed
+    /// to reference it even when it isn't in the default `main` schema.
+    public static func firstBaseTable(in catalog: String, connection: Connection) throws -> (schema: String, name: String)? {
+        let escaped = catalog.replacingOccurrences(of: "'", with: "''")
+        let tables = try connection.query("""
+            SELECT table_schema, table_name FROM information_schema.tables
+            WHERE table_catalog = '\(escaped)' AND table_type = 'BASE TABLE'
+            ORDER BY table_name, table_schema LIMIT 1
+            """)
+        guard tables.rowCount > 0,
+              let schema = tables[0].cast(to: String.self)[0],
+              let name = tables[1].cast(to: String.self)[0] else { return nil }
+        return (schema, name)
     }
 }
