@@ -555,8 +555,28 @@ public final class GridTableView: NSView {
         scheduleMinimapUpdate()
     }
 
+    private var pendingTopRow: Int?
+
+    var firstVisibleDisplayRow: Int? {
+        bounds.height > 0 ? visibleRowIndices().first : nil
+    }
+
+    func restoreTopRowOnLayout(_ row: Int) {
+        pendingTopRow = row
+        needsLayout = true
+    }
+
     public override func layout() {
         super.layout()
+        if let row = pendingTopRow, bounds.height > 0 {
+            pendingTopRow = nil
+            scrollView.layoutSubtreeIfNeeded()
+            let clip = scrollView.contentView
+            var target = clip.bounds
+            target.origin.y = tableView.rect(ofRow: row).minY
+            clip.scroll(to: clip.constrainBoundsRect(target).origin)
+            scrollView.reflectScrolledClipView(clip)
+        }
         updateDrawWindow()
         reportVisibleRows(force: false)
         updateMinimapNow()

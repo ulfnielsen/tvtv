@@ -302,7 +302,7 @@ final class AppModel {
                 }
                 try DatasetJSON.write(
                     view: needsSnapshot ? snapshot : view, metadata: metadata,
-                    connection: connection, to: url)
+                    connection: connection, to: url, rowKeyColumn: coordinator.editRowKey ?? "rowid")
             } catch {
                 errorMessage = "Save failed: \((error as? LocalizedError)?.errorDescription ?? "\(error)")"
                 return false
@@ -329,9 +329,10 @@ final class AppModel {
     /// edit table (see `DataSource.refreshTranscodedDataView`). On failure the
     /// save itself stands — surface the staleness instead of failing.
     private func refreshDatasetJSONBackingSnapshot() {
+        guard let key = coordinator.editRowKey else { return }
         do {
             let fresh = try DataSource.refreshTranscodedDataView(
-                fromEditTable: DataGridCoordinator.editView, connection: connection)
+                fromEditTable: DataGridCoordinator.editView, connection: connection, rowKeyColumn: key)
             if let old = tempParquetURL {
                 try? FileManager.default.removeItem(at: old)
             }
@@ -344,9 +345,15 @@ final class AppModel {
     /// Copy the entire source table or query result, without materializing it for editing.
     private func writeData(from view: String, toPath path: String, options: String) -> Bool {
         let escaped = path.replacingOccurrences(of: "'", with: "''")
+        let select: String
+        if view == DataGridCoordinator.editView, let key = coordinator.editRowKey {
+            let quoted = "\"" + key.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+            select = "SELECT * EXCLUDE (\(quoted)) FROM \"\(view)\" ORDER BY \(quoted)"
+        } else {
+            select = "SELECT * FROM \"\(view)\""
+        }
         do {
-            try connection.execute(
-                "COPY (SELECT * FROM \"\(view)\") TO '\(escaped)' \(options)")
+            try connection.execute("COPY (\(select)) TO '\(escaped)' \(options)")
             return true
         } catch {
             errorMessage = "Save failed: \((error as? LocalizedError)?.errorDescription ?? "\(error)")"

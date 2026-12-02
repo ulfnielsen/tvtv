@@ -56,14 +56,8 @@ public final class RowStore: @unchecked Sendable {
     private let columnNames: [String]
     private let spec: QuerySpec
 
-    /// When true, the page query also selects DuckDB's implicit `rowid`
-    /// pseudocolumn (only valid when `view` is a base TABLE — i.e. the
-    /// materialized `data_edit` table used for cell editing) and stores it per
-    /// row, so an edit can be applied with `UPDATE … WHERE rowid = <id>` to the
-    /// exact source row regardless of the current sort/filter. `false` for
-    /// read-only views (parquet/csv/query results), which have no stable
-    /// editable rowid.
-    private let includesRowID: Bool
+    /// Identifier of the stable edit key, or nil for read-only stores.
+    private let rowKeyColumn: String?
 
     /// Number of rows fetched per page. 10000.
     public let pageSize: Int
@@ -91,12 +85,12 @@ public final class RowStore: @unchecked Sendable {
     ///   - spec: optional pre-built WHERE/ORDER BY fragments. Defaults to
     ///     `.init()` (no clauses), which keeps the fixed-query behavior.
     public init(connection: Connection, view: String, pageSize: Int, spec: QuerySpec = .init(),
-                includesRowID: Bool = false) {
+                includesRowID: Bool = false, rowKeyColumn: String? = nil) {
         self.connection = connection
         self.view = view
         self.pageSize = pageSize
         self.spec = spec
-        self.includesRowID = includesRowID
+        self.rowKeyColumn = rowKeyColumn ?? (includesRowID ? "rowid" : nil)
 
         let countSQL = "SELECT COUNT(*) FROM \(Self.quote(view))\(spec.whereClause)"
         if let countResult = try? connection.query(countSQL),
@@ -109,6 +103,7 @@ public final class RowStore: @unchecked Sendable {
         let schemaSQL = "SELECT * FROM \(Self.quote(view)) LIMIT 0"
         if let schemaResult = try? connection.query(schemaSQL) {
             self.columnNames = (0..<schemaResult.columnCount).map { schemaResult.columnName(at: $0) }
+                .filter { $0 != rowKeyColumn }
         } else {
             self.columnNames = []
         }
@@ -164,11 +159,10 @@ public final class RowStore: @unchecked Sendable {
         let offset = page * pageSize
         let limit = pageSize
         var projection = columnNames.map { "\(Self.quote($0))::VARCHAR" }.joined(separator: ", ")
-        // When editing, tack the implicit rowid on as the LAST result column
-        // (uncast — kept as BIGINT), so it never appears in the displayed
-        // `columnNames`/cells but is available for `UPDATE … WHERE rowid = …`.
-        if includesRowID {
-            projection += ", rowid"
+        // Keep the key out of the display and copy projections. Page loads
+        // fetch it separately to target UPDATEs by source identity.
+        if let rowKeyColumn {
+            projection += ", \(Self.quote(rowKeyColumn))"
         }
         let sql = "SELECT \(projection) FROM \(Self.quote(view))\(spec.whereClause)\(spec.orderBy) LIMIT \(limit) OFFSET \(offset)"
 
@@ -180,9 +174,9 @@ public final class RowStore: @unchecked Sendable {
             }
 
             let rowCount = Int(result.rowCount)
-            let cellColumnCount = self.includesRowID ? Int(result.columnCount) - 1 : Int(result.columnCount)
+            let cellColumnCount = self.columnNames.count
             let stringColumns = (0..<cellColumnCount).map { result[DBInt($0)].cast(to: String.self) }
-            let rowIDColumn = self.includesRowID ? result[DBInt(cellColumnCount)].cast(to: Int64.self) : nil
+            let rowIDColumn = self.rowKeyColumn == nil ? nil : result[DBInt(cellColumnCount)].cast(to: Int64.self)
 
             var rows = [[Cell]]()
             rows.reserveCapacity(rowCount)
@@ -203,7 +197,7 @@ public final class RowStore: @unchecked Sendable {
             let range = offset..<(offset + rowCount)
             self.stateQueue.sync {
                 self.pages[page] = rows
-                if self.includesRowID { self.pageRowIDs[page] = rowIDs }
+                if self.rowKeyColumn != nil { self.pageRowIDs[page] = rowIDs }
                 self.loadingPages.remove(page)
             }
             self.onPageLoaded?(range)
@@ -263,7 +257,7 @@ public final class RowStore: @unchecked Sendable {
     /// loaded or this store isn't tracking rowids. Used by the editor to target
     /// the exact source row for an `UPDATE`.
     public func rowID(at index: Int) -> Int64? {
-        guard includesRowID, index >= 0, index < totalRowCount, pageSize > 0 else { return nil }
+        guard rowKeyColumn != nil, index >= 0, index < totalRowCount, pageSize > 0 else { return nil }
         let page = index / pageSize
         let local = index % pageSize
         return stateQueue.sync {

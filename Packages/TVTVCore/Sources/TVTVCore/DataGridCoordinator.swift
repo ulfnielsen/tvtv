@@ -290,9 +290,9 @@ public final class DataGridCoordinator {
     /// True when there are edits not yet written back to a file.
     public private(set) var isDirty: Bool = false
 
-    /// The file view (`data`) `editView` was materialized from — retained for
-    /// diagnostics / a future "revert to file".
-    private var editSourceView: String?
+    /// Private column in the edit table used for paging and writes. A source
+    /// column named `rowid` shadows DuckDB's pseudocolumn, so do not use it.
+    public private(set) var editRowKey: String?
 
     /// Undo history of applied edits: (rowid, source column index, prior cell).
     private var editUndoStack: [(rowID: Int64, sourceIndex: Int, old: Cell)] = []
@@ -451,6 +451,7 @@ public final class DataGridCoordinator {
         // and drops the dirty/undo state.
         isEditing = (view == Self.editView)
         if !isEditing {
+            editRowKey = nil
             isDirty = false
             editUndoStack = []
         }
@@ -504,13 +505,17 @@ public final class DataGridCoordinator {
     public func beginEditing() -> Bool {
         if isEditing { return true }
         guard let source = currentView, source != Self.editView, !isQueryResult else { return false }
+        let names = Set(currentColumns.map { $0.name.lowercased() })
+        var key = "__tvtv_row_key"
+        while names.contains(key) { key += "_" }
         do {
             try connection.execute(
-                "CREATE OR REPLACE TABLE \"\(Self.editView)\" AS SELECT * FROM \"\(source)\"")
+                "CREATE OR REPLACE TABLE \(Self.quoteIdentifier(Self.editView)) AS "
+                + "SELECT *, row_number() OVER () - 1 AS \(Self.quoteIdentifier(key)) FROM \(Self.quoteIdentifier(source))")
         } catch {
             return false
         }
-        editSourceView = source
+        editRowKey = key
         isEditing = true
         isDirty = false
         editUndoStack = []
@@ -538,21 +543,31 @@ public final class DataGridCoordinator {
 
         editUndoStack.append((rowID, sourceColumnIndex, old))
         isDirty = true
-        store.invalidatePage(containing: row)
-        store.ensureLoaded(around: row)
+        refreshEditedRows()
         return true
     }
 
     /// Undo the most recent edit (⌘Z). Re-applies the prior value by rowid and
     /// reloads the visible rows so the change shows.
     public func undoEdit() {
-        guard isEditing, let store = rowStore, let last = editUndoStack.popLast(),
-              let column = currentColumns.first(where: { $0.sourceIndex == last.sourceIndex })
+        guard isEditing, let last = editUndoStack.last,
+              let column = currentColumns.first(where: { $0.sourceIndex == last.sourceIndex }),
+              writeCell(rowID: last.rowID, columnName: column.name, value: last.old)
         else { return }
-        _ = writeCell(rowID: last.rowID, columnName: column.name, value: last.old)
+        editUndoStack.removeLast()
         isDirty = !editUndoStack.isEmpty
-        store.invalidatePage(containing: visibleFirstRow)
-        store.ensureLoaded(around: visibleFirstRow)
+        refreshEditedRows()
+    }
+
+    private func refreshEditedRows() {
+        let row = gridView?.firstVisibleDisplayRow ?? visibleFirstRow
+        distinctValueCache = [:]
+        rebuildStore(spec: QuerySpec(whereClause: buildWhereClause(), orderBy: buildOrderByClause()))
+        if totalRowCount > 0 {
+            let target = min(row, totalRowCount - 1)
+            gridView?.restoreTopRowOnLayout(target)
+            rowStore?.ensureLoaded(around: target)
+        }
     }
 
     /// Mark the current edits as saved (called after a successful write-back).
@@ -573,7 +588,8 @@ public final class DataGridCoordinator {
     /// string literals (or NULL) and rely on DuckDB casting to the column type;
     /// a cast failure returns false rather than throwing.
     private func writeCell(rowID: Int64, columnName: String, value: Cell) -> Bool {
-        let col = columnName.replacingOccurrences(of: "\"", with: "\"\"")
+        guard let key = editRowKey else { return false }
+        let col = Self.quoteIdentifier(columnName)
         let setExpr: String
         switch value {
         case .null:
@@ -583,7 +599,7 @@ public final class DataGridCoordinator {
         }
         do {
             try connection.execute(
-                "UPDATE \"\(Self.editView)\" SET \"\(col)\" = \(setExpr) WHERE rowid = \(rowID)")
+                "UPDATE \"\(Self.editView)\" SET \(col) = \(setExpr) WHERE \(Self.quoteIdentifier(key)) = \(rowID)")
             return true
         } catch {
             return false
@@ -632,8 +648,13 @@ public final class DataGridCoordinator {
         matchingColumnIndices = []
         currentMatch = nil
 
-        let store = RowStore(connection: connection, view: view, pageSize: Self.pageSize, spec: spec,
-                             includesRowID: isEditing)
+        var effectiveSpec = spec
+        if let key = editRowKey {
+            let keyOrder = Self.quoteIdentifier(key) + " ASC"
+            effectiveSpec.orderBy += (spec.orderBy.isEmpty ? " ORDER BY " : ", ") + keyOrder
+        }
+        let store = RowStore(connection: connection, view: view, pageSize: Self.pageSize, spec: effectiveSpec,
+                             rowKeyColumn: editRowKey)
         self.rowStore = store
         if spec.whereClause.isEmpty { unfilteredRowCount = store.totalRowCount }
         selectedRowCount = 0

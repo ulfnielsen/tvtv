@@ -196,17 +196,19 @@ enum DataSource {
     /// re-materialized from `data`) silently writes pre-save data back over
     /// the file. Returns the fresh temp parquet; the caller owns deleting the
     /// previous one.
-    static func refreshTranscodedDataView(fromEditTable editTable: String, connection: Connection) throws -> URL {
+    static func refreshTranscodedDataView(fromEditTable editTable: String, connection: Connection,
+                                          rowKeyColumn: String = "rowid") throws -> URL {
         let fresh = FileManager.default.temporaryDirectory
             .appendingPathComponent("tvtv-datasetjson-\(UUID().uuidString).parquet")
+        let key = quotedIdentifier(rowKeyColumn)
+        let projection = rowKeyColumn == "rowid" ? "*" : "* EXCLUDE (\(key))"
         do {
             try connection.execute(
-                "COPY (SELECT * FROM \(quotedIdentifier(editTable)) ORDER BY rowid) "
+                "COPY (SELECT \(projection) FROM \(quotedIdentifier(editTable)) ORDER BY \(key)) "
                 + "TO '\(escapedLiteral(fresh.path))' (FORMAT PARQUET)")
             try createDataView(from: "read_parquet('\(escapedLiteral(fresh.path))')", connection: connection)
-        } catch let error as OpenError {
-            throw error
         } catch {
+            try? FileManager.default.removeItem(at: fresh)
             throw OpenError.underlying("Could not refresh the view of the saved file: \(error)")
         }
         return fresh

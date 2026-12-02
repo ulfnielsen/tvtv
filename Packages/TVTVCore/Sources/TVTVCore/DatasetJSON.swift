@@ -324,8 +324,8 @@ public enum DatasetJSON {
         }
     }
 
-    /// Serialize `view` (the edited table — must have a stable `rowid`, i.e.
-    /// a real table like `data_edit`) as Dataset-JSON to `url`, in the flavor
+    /// Serialize `view`, a table with a stable nonnegative integer row key,
+    /// as Dataset-JSON to `url` in the flavor
     /// its extension names. The CDISC metadata round-trips verbatim — same
     /// attributes, spec attribute order — except `records`, which is counted
     /// from what is actually written, and `datasetJSONCreationDateTime`,
@@ -340,7 +340,7 @@ public enum DatasetJSON {
     /// replace — a failure mid-write cannot corrupt an existing file.
     public static func write(
         view: String, metadata: Metadata, connection: Connection, to url: URL,
-        creationDateTime: String? = nil
+        creationDateTime: String? = nil, rowKeyColumn: String = "rowid"
     ) throws {
         guard let flavor = Flavor(rawValue: url.pathExtension.lowercased()) else {
             throw WriteError.unsupportedExtension(url.pathExtension)
@@ -369,13 +369,13 @@ public enum DatasetJSON {
             switch flavor {
             case .ndjson:
                 try handle.write(contentsOf: Data((header + "\n").utf8))
-                try writeRows(view: view, metadata: metadata, connection: connection) { rows in
+                try writeRows(view: view, rowKeyColumn: rowKeyColumn, metadata: metadata, connection: connection) { rows in
                     try handle.write(contentsOf: Data((rows.joined(separator: "\n") + "\n").utf8))
                 }
             case .json:
                 try handle.write(contentsOf: Data((String(header.dropLast()) + ",\"rows\":[").utf8))
                 var first = true
-                try writeRows(view: view, metadata: metadata, connection: connection) { rows in
+                try writeRows(view: view, rowKeyColumn: rowKeyColumn, metadata: metadata, connection: connection) { rows in
                     let prefix = first ? "" : ","
                     first = false
                     try handle.write(contentsOf: Data((prefix + rows.joined(separator: ",")).utf8))
@@ -402,16 +402,17 @@ public enum DatasetJSON {
     /// just yield short pages, so the loop runs to max(rowid) rather than
     /// stopping at the first short page.
     private static func writeRows(
-        view: String, metadata: Metadata, connection: Connection,
+        view: String, rowKeyColumn: String, metadata: Metadata, connection: Connection,
         emit: ([String]) throws -> Void
     ) throws {
         let pageSize: Int64 = 10_000
         let projection = metadata.columns
             .map { "\(quotedIdentifier($0.name))::VARCHAR" }
             .joined(separator: ", ")
+        let key = quotedIdentifier(rowKeyColumn)
         let maxRowID: Int64?
         do {
-            let result = try connection.query("SELECT max(rowid) FROM \(quotedIdentifier(view))")
+            let result = try connection.query("SELECT max(\(key)) FROM \(quotedIdentifier(view))")
             maxRowID = result[0].cast(to: Int64.self)[0]
         } catch {
             throw WriteError.underlying("Could not read edited rows: \(error)")
@@ -420,7 +421,7 @@ public enum DatasetJSON {
         var low: Int64 = 0
         while low <= maxRowID {
             let sql = "SELECT \(projection) FROM \(quotedIdentifier(view)) "
-                + "WHERE rowid >= \(low) AND rowid < \(low + pageSize) ORDER BY rowid"
+                + "WHERE \(key) >= \(low) AND \(key) < \(low + pageSize) ORDER BY \(key)"
             let result: ResultSet
             do {
                 result = try connection.query(sql)

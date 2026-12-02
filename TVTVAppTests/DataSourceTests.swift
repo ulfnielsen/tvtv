@@ -1,3 +1,4 @@
+import AppKit
 import DuckDB
 import Foundation
 import TVTVCore
@@ -193,6 +194,31 @@ final class DataSourceTests: XCTestCase {
         XCTAssertEqual(edited[0].cast(to: String.self)[0], "999.5")
         let untouched = try connection2.query("SELECT v::VARCHAR FROM data WHERE id = 1")
         XCTAssertEqual(untouched[0].cast(to: String.self)[0], "1.5")
+    }
+
+    @MainActor
+    func testSaveAsOmitsEditKeyAndPreservesVisibleRowID() throws {
+        let source = tempDirectory.appendingPathComponent("rowids.csv")
+        let destination = tempDirectory.appendingPathComponent("edited.parquet")
+        try "rowid,label\n7,first\n7,second\n-1,last\n".write(to: source, atomically: true, encoding: .utf8)
+        let model = AppModel()
+        model.open(url: source)
+        model.setEditing(true)
+        let version = model.coordinator.dataVersion
+        let container = GridContainerView(frame: NSRect(x: 0, y: 0, width: 500, height: 300))
+        container.install(header: model.coordinator.headerView, grid: model.coordinator.gridView)
+        container.layoutSubtreeIfNeeded()
+        let deadline = Date().addingTimeInterval(5)
+        while model.coordinator.dataVersion == version && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        XCTAssertGreaterThan(model.coordinator.dataVersion, version, "the edit page should have loaded")
+        XCTAssertTrue(model.coordinator.applyEdit(row: 1, sourceColumnIndex: 1, newValue: .text("updated")))
+        XCTAssertTrue(model.saveAs(to: destination))
+
+        let preview = try FilePreview.load(url: destination)
+        XCTAssertEqual(preview.columns.map(\.name), ["rowid", "label"])
+        XCTAssertEqual(preview.rows, [["7", "first"], ["7", "updated"], ["-1", "last"]])
     }
 
     func testFilePreviewReadsCappedFirstRowsWithColumnsAndTotal() throws {

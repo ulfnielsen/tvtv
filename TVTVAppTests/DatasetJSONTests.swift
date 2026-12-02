@@ -501,6 +501,11 @@ final class DatasetJSONTests: XCTestCase {
         let reopened = try DataSource.open(url: fileURL, connection: connection)
         XCTAssertEqual(reopened.datasetJSON?.records, 3)
         XCTAssertEqual(reopened.datasetJSON?.label, "Demographics")
+        let rows = try connection.query("SELECT USUBJID FROM data")
+        XCTAssertEqual((0..<rows.rowCount).map { rows[0].cast(to: String.self)[$0] }, ["001", "002", "003"])
+        model.reload()
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(model.coordinator.totalRowCount, 3)
         XCTAssertEqual(
             try varcharCell("SELECT BMI FROM data WHERE USUBJID = '001'", connection: connection),
             "23.4567890123456789012345")
