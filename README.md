@@ -8,7 +8,8 @@ data on demand rather than loading whole files into memory.
 ## Features
 
 - **Grid** — virtualized `NSTableView` rendering; opens multi-GB files fast and
-  pages rows lazily (10,000-row pages) so memory stays flat with file size.
+  loads rows on demand in 10,000-row pages. Loaded pages stay cached for Find,
+  so memory can grow as you browse more of a file.
 - **Sort / filter / search** — click a header to sort, per-column quick-filter
   popovers, and in-grid text search with next/previous (⌘G / ⇧⌘G) and highlight.
   Use **All Columns** beside Find to search loaded rows in just one column.
@@ -23,7 +24,8 @@ data on demand rather than loading whole files into memory.
 - **Save As** (⇧⌘S) — save an opened file, edits, or SQL results as Parquet or
   CSV, without entering editing mode. Dataset-JSON files can also be saved
   with their CDISC metadata preserved.
-- **Toolbar** — open, attach another file as a table, reload, Save As.
+- **Toolbar** — open, attach a Parquet, CSV, TSV, or Dataset-JSON file as a
+  queryable table, reload, Save As.
 - **Row navigation** — the footer shows the selected row or, when none is
   selected, the first visible row. Press ⌥⌘G to jump to a row. Row numbers
   start at 1 and follow the current sort and filter order.
@@ -76,8 +78,9 @@ Gatekeeper rejects them everywhere else. The hardened runtime is on in *every*
 configuration (`ENABLE_HARDENED_RUNTIME` in `project.yml`) — notarization
 requires it, so a build that breaks under it should fail on the dev loop, not at
 release time. Release builds additionally set
-`CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO`: TVTV declares no entitlements, and
-Xcode's injected default is `get-task-allow`, which the notary service rejects.
+`CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO`: the app itself declares no entitlements;
+Quick Look has its own sandbox entitlements. Xcode's injected
+`get-task-allow` entitlement is rejected by the notary service.
 
 Signing stays inside-out and stays Xcode's job — the QuickLook appex is signed
 before it is embedded, then sealed by reference in the app's signature. Nothing
@@ -91,12 +94,15 @@ scripts/release.sh minor        # 1.0.1 -> 1.1.0
 scripts/release.sh --dry-run    # everything except commit/tag/push/publish
 ```
 
-The script runs the tests, stamps the version, builds and signs, asserts the app
-*and* the embedded appex are Developer ID signed with the hardened runtime and a
-secure timestamp, notarizes and staples the app, packages a stapled `.zip` and a
-separately notarized + stapled `.dmg`, then commits, tags, pushes, and creates
-the GitHub release with both assets. Any failure after the version stamp reverts
-it, leaving the tree as found.
+The script runs the app, TVTVCore, and Rust tests, then stamps the version and
+builds. It checks the Rust archive's deployment target and verifies the Developer
+ID signature, hardened runtime, and secure timestamp on both the app and the
+Quick Look extension. It notarizes and staples
+the app, packages it in a `.zip`, and separately notarizes and staples the
+`.dmg`. Then it commits, tags, pushes the branch and tag atomically, and creates
+the GitHub release with both assets. Failures before the release commit restore
+the version files. After the commit, resume publication from that commit and tag
+rather than bumping again.
 
 `--dry-run` stops after packaging — nothing is committed, tagged, pushed or
 published, and the version stamp is rolled back. It still submits to Apple, so

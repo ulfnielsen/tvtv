@@ -7,7 +7,7 @@
 #   scripts/build-rust.sh
 #
 # What this does:
-#   1. `cargo build --release` in rust/tvtv-vortex, producing
+#   1. `cargo build --locked --release` in rust/tvtv-vortex, producing
 #      rust/tvtv-vortex/target/release/libtvtv_vortex.a for the host arch
 #      (this project is arm64-only — see project.yml's ARCHS/VALID_ARCHS —
 #      so a plain host build already targets the right arch; no
@@ -47,8 +47,16 @@ if ! command -v cargo >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "==> [build-rust.sh] cargo build --release ($RUST_DIR)"
-( cd "$RUST_DIR" && cargo build --release )
+# Xcode supplies the deployment target in its build phase. Use the same
+# project value for standalone builds; otherwise cc defaults to the SDK's OS.
+if [ -z "${MACOSX_DEPLOYMENT_TARGET:-}" ]; then
+  MACOSX_DEPLOYMENT_TARGET="$(awk '$1 == "MACOSX_DEPLOYMENT_TARGET:" { gsub(/"/, "", $2); print $2; exit }' "$REPO_ROOT/project.yml")"
+fi
+[ -n "$MACOSX_DEPLOYMENT_TARGET" ] || { echo "error: MACOSX_DEPLOYMENT_TARGET is missing" >&2; exit 1; }
+export MACOSX_DEPLOYMENT_TARGET
+
+echo "==> [build-rust.sh] cargo build --locked --release ($RUST_DIR, macOS $MACOSX_DEPLOYMENT_TARGET)"
+( cd "$RUST_DIR" && cargo build --locked --release )
 
 STATICLIB="$RUST_DIR/target/release/libtvtv_vortex.a"
 if [ ! -f "$STATICLIB" ]; then
