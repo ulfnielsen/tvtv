@@ -83,6 +83,7 @@ final class RowContentView: NSView {
     // normal UI font -- headers are NOT monospaced. Same point size as the
     // rest of the UI (`smallSystemFontSize`); only the font family changes.
     private static let cellFont = NSFont.monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+    private static let asciiAdvance = ("0" as NSString).size(withAttributes: [.font: cellFont]).width
     private static let paragraphStyle: NSParagraphStyle = {
         let p = NSMutableParagraphStyle()
         p.lineBreakMode = .byTruncatingTail
@@ -105,6 +106,32 @@ final class RowContentView: NSView {
         .foregroundColor: NSColor.labelColor,
         .paragraphStyle: paragraphStyle,
     ]
+
+    /// Keep text shaping proportional to the width for long, simple cells.
+    /// Leave extra ASCII glyphs so AppKit still chooses the actual ellipsis
+    /// and layout. Tabs, paragraph breaks, and non-ASCII can affect shaping
+    /// or direction beyond the visible prefix, so use the full text for them.
+    /// This is presentation-only; the grid retains the original cell value.
+    static func displayText(_ text: String, width: CGFloat) -> String {
+        let bytes = text.utf8
+        let overscan = 8
+        guard width.isFinite, width > 0, asciiAdvance > 0 else { return text }
+        let visibleGlyphs = (width / asciiAdvance).rounded(.up)
+
+        func prefix(_ bytes: UnsafeBufferPointer<UInt8>) -> String? {
+            guard visibleGlyphs < CGFloat(bytes.count - overscan) else { return nil }
+            let firstHidden = Int(visibleGlyphs)
+            let end = firstHidden + overscan
+            // If the cutoff is inside a long run of spaces, a shortened
+            // string can appear to end there and lose AppKit's ellipsis.
+            guard bytes[firstHidden..<end].contains(where: { $0 != 0x20 }),
+                  bytes.allSatisfy({ $0 >= 0x20 && $0 <= 0x7e }) else { return nil }
+            return String(decoding: bytes.prefix(end), as: UTF8.self)
+        }
+        // Native UTF-8 strings are generally contiguous. Leave foreign
+        // backing storage alone rather than flattening it for a cell draw.
+        return (bytes.withContiguousStorageIfAvailable(prefix) ?? nil) ?? text
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let columnLayout,
@@ -157,7 +184,7 @@ final class RowContentView: NSView {
                 // `textAttributes` doc above.
                 let displayString: String
                 switch cell {
-                case .text(let string): displayString = string
+                case .text(let string): displayString = Self.displayText(string, width: textRect.width)
                 case .null: displayString = ""
                 }
                 (displayString as NSString).draw(

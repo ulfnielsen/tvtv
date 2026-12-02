@@ -42,6 +42,78 @@ final class RowContentViewRenderTests: XCTestCase {
         return maxA
     }
 
+    func testLongPlainTextDrawInputScalesWithWidth() {
+        let original = String(repeating: "0123456789", count: 400)
+        let narrow = RowContentView.displayText(original, width: 80)
+        let wide = RowContentView.displayText(original, width: 300)
+        XCTAssertLessThan(narrow.utf8.count, 40)
+        XCTAssertGreaterThan(wide.utf8.count, narrow.utf8.count)
+        XCTAssertLessThan(wide.utf8.count, 100)
+        XCTAssertTrue(original.hasPrefix(narrow))
+        XCTAssertEqual(original.utf8.count, 4_000)
+    }
+
+    func testShortOrComplexTextKeepsFullDrawInput() {
+        let short = "abc 123"
+        let prefix = String(repeating: "plain text ", count: 230)
+        for text in [short, prefix + "א", prefix + "e\u{301}", prefix + "👩🏽‍💻", prefix + "\t", prefix + "\n"] {
+            XCTAssertEqual(RowContentView.displayText(text, width: 80), text)
+        }
+        XCTAssertEqual(RowContentView.displayText(prefix, width: .infinity), prefix)
+    }
+
+    func testBoundedPlainTextRendersTheSameTruncationAsFullText() {
+        for string in [String(repeating: "some spaced words ", count: 100),
+                       String(repeating: "abcdefghij", count: 200),
+                       String(repeating: "   ", count: 500) + "end",
+                       "start" + String(repeating: " ", count: 1_000) + "end"] {
+            for width: CGFloat in [50, 100, 272] {
+                let frame = NSRect(x: 0, y: 0, width: width, height: 20)
+                let view = RowContentView(frame: frame)
+                view.columnLayout = ColumnLayout(widths: [width], order: [0])
+                view.columnWidths = [width]
+                view.columnXPositions = [0]
+                view.drawnMaxX = width
+                view.values = [.text(string)]
+                let actual = render(view)
+                let expected = render(UnboundedCell(frame: frame, text: string))
+                // Ignore the production grid's right-edge separator.
+                for x in 0..<(actual.pixelsWide - 2) {
+                    for y in 0..<actual.pixelsHigh {
+                        let actualPixel = actual.colorAt(x: x, y: y)
+                        let expectedPixel = expected.colorAt(x: x, y: y)
+                        if actualPixel != expectedPixel {
+                            XCTFail("\(String(string.prefix(20)).debugDescription), width \(width), x=\(x), y=\(y): \(String(describing: actualPixel)) vs \(String(describing: expectedPixel))")
+                            return
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private final class UnboundedCell: NSView {
+        let text: String
+        override var isFlipped: Bool { true }
+
+        init(frame: NSRect, text: String) {
+            self.text = text
+            super.init(frame: frame)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError("Use init(frame:text:)") }
+
+        override func draw(_ dirtyRect: NSRect) {
+            let style = NSMutableParagraphStyle()
+            style.lineBreakMode = .byTruncatingTail
+            (text as NSString).draw(with: bounds.insetBy(dx: 4, dy: 1),
+                options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+                attributes: [.font: NSFont.monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular),
+                             .foregroundColor: NSColor.labelColor, .paragraphStyle: style], context: nil)
+        }
+    }
+
     func test_rowContentView_drawsInsideWindow_andNothingOutsideWindow() {
         // 20 columns × 100 pt → x = 0,100,…,1900; total 2000.
         let layout = ColumnLayout(widths: Array(repeating: 100, count: 20), order: Array(0..<20))
