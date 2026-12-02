@@ -309,7 +309,7 @@ final class KeyboardNavigationTests: XCTestCase {
         down()
         XCTAssertEqual(table?.selectedRow, 0, "↓ after sort starts at the top: \(state)")
 
-        coordinator.setExcluded(["row_1"], forColumn: "label")
+        coordinator.setExcluded([.text("row_1")], forColumn: "label")
         waitForCurrentGrid()
         XCTAssertTrue(window.firstResponder === table, "after filter: \(state)")
     }

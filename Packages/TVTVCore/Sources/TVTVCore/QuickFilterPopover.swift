@@ -48,10 +48,10 @@ struct QuickFilterPopover: View {
 
     /// The set the checklist starts pre-checked/unchecked against — mirrors
     /// `DataGridCoordinator.excludedValues[columnName]` at popover-open time.
-    @State private var excluded: Set<String>
+    @State private var excluded: Set<FilterValue>
 
     /// Called with the final excluded set when the user commits (Done).
-    let onApply: (Set<String>) -> Void
+    let onApply: (Set<FilterValue>) -> Void
 
     /// Called when the user dismisses without committing (Cancel).
     let onCancel: () -> Void
@@ -59,8 +59,8 @@ struct QuickFilterPopover: View {
     init(
         columnName: String,
         loader: DistinctValuesLoader,
-        initiallyExcluded: Set<String>,
-        onApply: @escaping (Set<String>) -> Void,
+        initiallyExcluded: Set<FilterValue>,
+        onApply: @escaping (Set<FilterValue>) -> Void,
         onCancel: @escaping () -> Void
     ) {
         self.columnName = columnName
@@ -70,23 +70,15 @@ struct QuickFilterPopover: View {
         self.onCancel = onCancel
     }
 
-    /// The pseudo-value the "(null)" row toggles — matches
-    /// `DataGridCoordinator.nullSentinel` (kept as a separate constant here
-    /// so this view has no compile-time dependency direction issue; the two
-    /// are asserted equal in tests).
-    static let nullRowValue = DataGridCoordinator.nullSentinel
-
-    /// Select All: include every listed value and "(null)". An exclusion for a
-    /// value NOT in `values` (the list is capped at 500) is kept — it isn't
-    /// visible here, so the button shouldn't silently undo it.
-    static func selectingAll(values: [String], excluded: Set<String>) -> Set<String> {
-        excluded.subtracting(values).subtracting([nullRowValue])
+    /// Select All: include every listed value and SQL NULL, leaving any
+    /// exclusions for values outside the capped list unchanged.
+    static func selectingAll(values: [String], excluded: Set<FilterValue>) -> Set<FilterValue> {
+        excluded.subtracting(values.map(FilterValue.text)).subtracting([.null])
     }
 
-    /// Select None: exclude every listed value and "(null)" (keeping any
-    /// existing exclusions).
-    static func selectingNone(values: [String], excluded: Set<String>) -> Set<String> {
-        excluded.union(values).union([nullRowValue])
+    /// Select None: exclude every listed value and SQL NULL.
+    static func selectingNone(values: [String], excluded: Set<FilterValue>) -> Set<FilterValue> {
+        excluded.union(values.map(FilterValue.text)).union([.null])
     }
 
     var body: some View {
@@ -119,9 +111,9 @@ struct QuickFilterPopover: View {
             Group {
                 if let values = loader.values {
                     List {
-                        checkRow(label: "(null)", value: Self.nullRowValue)
+                        checkRow(label: "(null)", value: .null)
                         ForEach(values, id: \.self) { value in
-                            checkRow(label: value, value: value)
+                            checkRow(label: value == "(null)" ? "\"(null)\"" : value, value: .text(value))
                         }
                     }
                     .listStyle(.plain)
@@ -153,7 +145,7 @@ struct QuickFilterPopover: View {
         .frame(width: 260)
     }
 
-    private func checkRow(label: String, value: String) -> some View {
+    private func checkRow(label: String, value: FilterValue) -> some View {
         Toggle(isOn: Binding(
             get: { !excluded.contains(value) },
             set: { isIncluded in

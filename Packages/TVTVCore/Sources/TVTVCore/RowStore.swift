@@ -116,7 +116,8 @@ public final class RowStore: @unchecked Sendable {
         let page = index / pageSize
         let local = index % pageSize
         return stateQueue.sync {
-            pages[page]?[local]
+            guard let rows = pages[page], rows.indices.contains(local) else { return nil }
+            return rows[local]
         }
     }
 

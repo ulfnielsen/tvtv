@@ -4,22 +4,20 @@ import DuckDB
 
 @MainActor
 final class QuickFilterSelectAllTests: XCTestCase {
-    private let null = QuickFilterPopover.nullRowValue
-
     func test_selectAll_includesEveryListedValueAndNull() {
-        let excluded: Set<String> = ["a", "b", null]
+        let excluded: Set<FilterValue> = [.text("a"), .text("b"), .null]
         XCTAssertEqual(QuickFilterPopover.selectingAll(values: ["a", "b", "c"], excluded: excluded), [])
     }
 
     func test_selectAll_keepsExclusionsForValuesNotListed() {
         // A value excluded earlier but absent from this (possibly capped) list
         // isn't visible, so Select All must not silently re-include it.
-        XCTAssertEqual(QuickFilterPopover.selectingAll(values: ["a"], excluded: ["a", "zz"]), ["zz"])
+        XCTAssertEqual(QuickFilterPopover.selectingAll(values: ["a"], excluded: [.text("a"), .text("zz")]), [.text("zz")])
     }
 
     func test_selectNone_excludesEveryListedValueAndNull() {
-        XCTAssertEqual(QuickFilterPopover.selectingNone(values: ["a", "b"], excluded: ["zz"]),
-                       ["a", "b", null, "zz"])
+        XCTAssertEqual(QuickFilterPopover.selectingNone(values: ["a", "(null)"], excluded: [.text("zz")]),
+                       [.text("a"), .text("(null)"), .null, .text("zz")])
     }
 
     func test_selectNone_thenApply_hidesAllRows() throws {

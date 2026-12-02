@@ -110,7 +110,7 @@ final class DataGridCoordinatorTests: XCTestCase {
         let coordinator = DataGridCoordinator(connection: connection)
         coordinator.switchTo(view: "coord_fixture", columns: columns)
         XCTAssertTrue(coordinator.beginEditing())
-        coordinator.setExcluded(["hidden"], forColumn: "label")
+        coordinator.setExcluded([.text("hidden")], forColumn: "label")
         coordinator.handleVisibleRows(first: 0, last: 10)
         spin(until: { coordinator.rowForTesting(at: 0) != nil })
         XCTAssertEqual(coordinator.totalRowCount, 500)

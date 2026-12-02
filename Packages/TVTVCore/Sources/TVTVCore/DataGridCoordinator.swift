@@ -2,6 +2,12 @@ import AppKit
 import DuckDB
 import Foundation
 import Observation
+
+/// A quick-filter value, with SQL NULL distinct from all display strings.
+public enum FilterValue: Hashable, Sendable {
+    case null
+    case text(String)
+}
 import SwiftUI
 
 /// Minimal description of a grid column: its display name, its stable SOURCE
@@ -305,25 +311,9 @@ public final class DataGridCoordinator {
 
     // MARK: Filter state
 
-    /// Sentinel string representing SQL NULL inside a column's exclusion
-    /// set. `excludedValues[name]` is a set of "real" VARCHAR-cast values
-    /// (as returned by `fetchDistinctValues`, which itself never returns
-    /// NULL) optionally UNIONed with this sentinel — the pseudo-value the
-    /// filter popover's "(null)" row toggles. `buildWhereClause` splits a
-    /// column's set back into "real values" vs. "this sentinel" to choose
-    /// among the three branches described in its own doc.
-    ///
-    /// Simplifying assumption (documented): a data column whose actual
-    /// VARCHAR-cast value is literally the string `"(null)"` would be
-    /// indistinguishable from an excluded NULL. Accepted as out of scope for
-    /// this milestone.
-    public static let nullSentinel = "(null)"
-
-    /// Per-column excluded values (column name → excluded string values,
-    /// optionally including `nullSentinel`). Empty means "no filter" for
-    /// that column; a column with an empty set is never stored (see
-    /// `setExcluded`).
-    public private(set) var excludedValues: [String: Set<String>] = [:]
+    /// Values unchecked in each column's filter. Missing or empty sets mean
+    /// no filter for the column.
+    public private(set) var excludedValues: [String: Set<FilterValue>] = [:]
 
     /// Cache of `fetchDistinctValues` results, keyed by column name.
     /// Cleared on `switchTo` (new view ⇒ stale values); NOT invalidated by
@@ -959,7 +949,7 @@ public final class DataGridCoordinator {
     /// `WHERE` (combined with the current `ORDER BY`, so filtering preserves
     /// the active sort) — via `rebuildStore`, the same generation-safe path
     /// `switchTo`/`toggleSort` use.
-    public func setExcluded(_ values: Set<String>, forColumn name: String) {
+    public func setExcluded(_ values: Set<FilterValue>, forColumn name: String) {
         if values.isEmpty {
             excludedValues.removeValue(forKey: name)
         } else {
@@ -981,12 +971,8 @@ public final class DataGridCoordinator {
     }
 
     /// Builds the ` WHERE …` fragment from `excludedValues`. For each
-    /// filtered column, splits its excluded set into "real" values vs.
-    /// `nullSentinel` and picks one of three branches:
-    ///
-    /// - values only: `"<col>"::VARCHAR NOT IN ('v1','v2',…)`
-    /// - NULL only: `"<col>" IS NOT NULL`
-    /// - values + NULL: `("<col>"::VARCHAR NOT IN (…) AND "<col>" IS NOT NULL)`
+    /// filtered column, splits text and NULL exclusions. `NOT IN` alone
+    /// drops NULL (UNKNOWN), so text-only exclusion explicitly keeps NULL.
     ///
     /// Per-column conditions are joined ` AND `, prefixed ` WHERE `; empty
     /// string if nothing is excluded anywhere. Column names are
@@ -999,8 +985,11 @@ public final class DataGridCoordinator {
             guard let excluded = excludedValues[name], !excluded.isEmpty else { return nil }
 
             let column = Self.quoteIdentifier(name)
-            let excludesNull = excluded.contains(Self.nullSentinel)
-            let realValues = excluded.subtracting([Self.nullSentinel]).sorted()
+            let excludesNull = excluded.contains(.null)
+            let realValues = excluded.compactMap { value -> String? in
+                guard case .text(let text) = value else { return nil }
+                return text
+            }.sorted()
 
             let notInClause: String? = realValues.isEmpty ? nil : {
                 let list = realValues.map { "'\(Self.escapeLiteral($0))'" }.joined(separator: ",")
@@ -1012,7 +1001,7 @@ public final class DataGridCoordinator {
             case (let notIn?, true):
                 return "(\(notIn) AND \(isNotNullClause))"
             case (let notIn?, false):
-                return notIn
+                return "(\(column) IS NULL OR \(notIn))"
             case (nil, true):
                 return isNotNullClause
             case (nil, false):

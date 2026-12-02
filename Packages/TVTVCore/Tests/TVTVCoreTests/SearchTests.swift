@@ -493,7 +493,7 @@ final class SearchTests: XCTestCase {
         XCTAssertEqual(coordinator.searchTerm, "target", "toggleSort must NOT reset an active search term")
 
         let versionBeforeFilter = coordinator.dataVersion
-        coordinator.setExcluded(["other"], forColumn: "label")
+        coordinator.setExcluded([.text("other")], forColumn: "label")
         coordinator.handleVisibleRows(first: 0, last: 9)
         spin(until: { coordinator.dataVersion > versionBeforeFilter })
         XCTAssertEqual(coordinator.searchTerm, "target", "setExcluded must NOT reset an active search term")

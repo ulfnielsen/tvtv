@@ -89,6 +89,27 @@ final class RowStoreTests: XCTestCase {
         XCTAssertNil(store.rowID(at: 0))
     }
 
+    func testLoadedShortPageReturnsNilBeyondItsEnd() throws {
+        try connection.execute("CREATE TABLE shrinking AS SELECT i AS id FROM range(3) t(i)")
+        let partial = RowStore(connection: connection, view: "shrinking", pageSize: 3)
+        try connection.execute("DELETE FROM shrinking WHERE id > 0")
+        let partialLoaded = expectation(description: "short page fetched")
+        partial.onPageLoaded = { _ in partialLoaded.fulfill() }
+        partial.ensureLoaded(around: 2)
+        wait(for: [partialLoaded], timeout: 5)
+        XCTAssertEqual(partial.row(at: 0), [.text("0")])
+        XCTAssertNil(partial.row(at: 1))
+        XCTAssertNil(partial.row(at: 2))
+
+        let empty = RowStore(connection: connection, view: "shrinking", pageSize: 3)
+        try connection.execute("DELETE FROM shrinking")
+        let emptyLoaded = expectation(description: "empty page fetched")
+        empty.onPageLoaded = { _ in emptyLoaded.fulfill() }
+        empty.ensureLoaded(around: 0)
+        wait(for: [emptyLoaded], timeout: 5)
+        XCTAssertNil(empty.row(at: 0))
+    }
+
     // (b) row(at:) is nil before load, then correct after ensureLoaded + onPageLoaded fires.
     func testRowIsNilBeforeLoadThenCorrectAfterEnsureLoaded() {
         let store = RowStore(connection: connection, view: "row_store_fixture", pageSize: Self.pageSize)

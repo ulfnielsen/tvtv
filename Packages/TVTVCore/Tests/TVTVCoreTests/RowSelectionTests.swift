@@ -160,7 +160,7 @@ final class RowSelectionTests: XCTestCase {
                        ColumnInfo(name: "label", sourceIndex: 1),
                        ColumnInfo(name: "note", sourceIndex: 2)]
         coordinator.switchTo(view: "sel_fixture", columns: columns)
-        coordinator.setExcluded(["row_1", "row_2"], forColumn: "label")
+        coordinator.setExcluded([.text("row_1"), .text("row_2")], forColumn: "label")
         XCTAssertTrue(coordinator.goToRow(498))
         XCTAssertEqual(coordinator.currentRowNumber, 498)
         XCTAssertEqual(coordinator.gridView?.selectedRowIndexes, IndexSet(integer: 497))
@@ -197,7 +197,7 @@ final class RowSelectionTests: XCTestCase {
         coordinator.gridView?.selectRows(IndexSet([1, 2]))
         XCTAssertEqual(coordinator.selectedRowCount, 2)
 
-        coordinator.setExcluded(["row_1", "row_2"], forColumn: "label")
+        coordinator.setExcluded([.text("row_1"), .text("row_2")], forColumn: "label")
         XCTAssertEqual(coordinator.totalRowCount, 498)
         XCTAssertEqual(coordinator.unfilteredRowCount, 500)
         XCTAssertEqual(coordinator.selectedRowCount, 0, "a rebuilt grid starts with no selection")

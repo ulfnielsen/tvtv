@@ -6,14 +6,8 @@ import DuckDB
 /// `excludedValues`/`setExcluded`/`fetchDistinctValues`/`buildWhereClause`,
 /// and its composition with sort (`buildOrderByClause`).
 ///
-/// `buildWhereClause()`'s three branches: values-only
-/// exclusion → `"<col>"::VARCHAR NOT IN (...)`; NULL-only → `"<col>" IS NOT
-/// NULL`; values+NULL → `("<col>"::VARCHAR NOT IN (...) AND "<col>" IS NOT
-/// NULL)`; conditions for multiple columns joined ` AND `, prefixed ` WHERE `;
-/// empty when nothing is excluded. NULL exclusion is represented by the
-/// sentinel `DataGridCoordinator.nullSentinel` inside a column's
-/// `excludedValues` set (see that constant's doc for the representation and
-/// its one documented simplifying assumption).
+/// Text-only exclusions keep NULL; a typed NULL exclusion is independent
+/// of every text value.
 ///
 /// Multi-column/multi-value ordering: this implementation sorts column names
 /// and values alphabetically for determinism, and these tests pin that choice.
@@ -55,22 +49,22 @@ final class FilterTests: XCTestCase {
 
     func test_buildWhereClause_valuesOnly_escapesEmbeddedQuote() {
         let coordinator = makeCoordinator()
-        coordinator.setExcluded(["it's", "plain"], forColumn: "name")
+        coordinator.setExcluded([.text("it's"), .text("plain")], forColumn: "name")
         XCTAssertEqual(
             coordinator.buildWhereClause(),
-            " WHERE \"name\"::VARCHAR NOT IN ('it''s','plain')"
+            " WHERE (\"name\" IS NULL OR \"name\"::VARCHAR NOT IN ('it''s','plain'))"
         )
     }
 
     func test_buildWhereClause_nullOnly() {
         let coordinator = makeCoordinator()
-        coordinator.setExcluded([DataGridCoordinator.nullSentinel], forColumn: "name")
+        coordinator.setExcluded([.null], forColumn: "name")
         XCTAssertEqual(coordinator.buildWhereClause(), " WHERE \"name\" IS NOT NULL")
     }
 
     func test_buildWhereClause_valuesAndNull() {
         let coordinator = makeCoordinator()
-        coordinator.setExcluded(["b", "a", DataGridCoordinator.nullSentinel], forColumn: "name")
+        coordinator.setExcluded([.text("b"), .text("a"), .null], forColumn: "name")
         XCTAssertEqual(
             coordinator.buildWhereClause(),
             " WHERE (\"name\"::VARCHAR NOT IN ('a','b') AND \"name\" IS NOT NULL)"
@@ -79,19 +73,36 @@ final class FilterTests: XCTestCase {
 
     func test_buildWhereClause_multipleColumns_joinedByAnd() {
         let coordinator = makeCoordinator()
-        coordinator.setExcluded(["x"], forColumn: "name")
-        coordinator.setExcluded(["1"], forColumn: "id")
+        coordinator.setExcluded([.text("x")], forColumn: "name")
+        coordinator.setExcluded([.text("1")], forColumn: "id")
         XCTAssertEqual(
             coordinator.buildWhereClause(),
-            " WHERE \"id\"::VARCHAR NOT IN ('1') AND \"name\"::VARCHAR NOT IN ('x')"
+            " WHERE (\"id\" IS NULL OR \"id\"::VARCHAR NOT IN ('1')) AND (\"name\" IS NULL OR \"name\"::VARCHAR NOT IN ('x'))"
         )
     }
 
     func test_buildWhereClause_clearingExclusionRemovesColumn() {
         let coordinator = makeCoordinator()
-        coordinator.setExcluded(["x"], forColumn: "name")
+        coordinator.setExcluded([.text("x")], forColumn: "name")
         coordinator.setExcluded([], forColumn: "name")
         XCTAssertEqual(coordinator.buildWhereClause(), "")
+    }
+
+    func testTextExclusionKeepsNullAndLiteralNullText() throws {
+        try connection.execute("""
+            CREATE VIEW nullable_fixture AS
+            SELECT * FROM (VALUES ('keep'), ('hide'), (NULL), ('(null)')) t(name)
+            """)
+        let coordinator = DataGridCoordinator(connection: connection)
+        coordinator.switchTo(view: "nullable_fixture", columns: [ColumnInfo(name: "name", sourceIndex: 0)])
+        func retained(excluding value: FilterValue) throws -> [String?] {
+            coordinator.setExcluded([value], forColumn: "name")
+            let rows = try connection.query("SELECT * FROM nullable_fixture\(coordinator.buildWhereClause()) ORDER BY name NULLS LAST")
+            return (0..<rows.rowCount).map { rows[0].cast(to: String.self)[$0] }
+        }
+        XCTAssertEqual(try retained(excluding: .text("hide")), ["(null)", "keep", nil])
+        XCTAssertEqual(try retained(excluding: .text("(null)")), ["hide", "keep", nil])
+        XCTAssertEqual(try retained(excluding: .null), ["(null)", "hide", "keep"])
     }
 
     // MARK: - fetchDistinctValues
@@ -192,7 +203,7 @@ final class FilterTests: XCTestCase {
         let coordinator = makeCoordinator()
         XCTAssertEqual(coordinator.totalRowCount, 25)
 
-        coordinator.setExcluded(["0", "1", "2"], forColumn: "id")
+        coordinator.setExcluded([.text("0"), .text("1"), .text("2")], forColumn: "id")
         XCTAssertEqual(coordinator.totalRowCount, 22)
 
         coordinator.setExcluded([], forColumn: "id")
@@ -203,8 +214,8 @@ final class FilterTests: XCTestCase {
         let coordinator = makeCoordinator()
         XCTAssertEqual(coordinator.excludedValues["id"], nil)
 
-        coordinator.setExcluded(["0"], forColumn: "id")
-        XCTAssertEqual(coordinator.excludedValues["id"], ["0"])
+        coordinator.setExcluded([.text("0")], forColumn: "id")
+        XCTAssertEqual(coordinator.excludedValues["id"], [.text("0")])
 
         coordinator.setExcluded([], forColumn: "id")
         XCTAssertNil(coordinator.excludedValues["id"])
@@ -222,10 +233,10 @@ final class FilterTests: XCTestCase {
         let coordinator = makeCoordinator()
         XCTAssertEqual(coordinator.headerView?.filteredColumns, [])
 
-        coordinator.setExcluded(["v1"], forColumn: "name")
+        coordinator.setExcluded([.text("v1")], forColumn: "name")
         XCTAssertEqual(coordinator.headerView?.filteredColumns, [1]) // name's sourceIndex
 
-        coordinator.setExcluded(["0"], forColumn: "id")
+        coordinator.setExcluded([.text("0")], forColumn: "id")
         XCTAssertEqual(coordinator.headerView?.filteredColumns, [0, 1])
 
         coordinator.setExcluded([], forColumn: "name")
@@ -245,7 +256,7 @@ final class FilterTests: XCTestCase {
             ColumnInfo(name: "id", sourceIndex: 0),
         ])
 
-        coordinator.setExcluded(["v1"], forColumn: "name")
+        coordinator.setExcluded([.text("v1")], forColumn: "name")
         XCTAssertEqual(coordinator.headerView?.filteredColumns, [2])
     }
 
@@ -253,7 +264,7 @@ final class FilterTests: XCTestCase {
 
     func test_switchTo_resetsExcludedValues() {
         let coordinator = makeCoordinator()
-        coordinator.setExcluded(["0"], forColumn: "id")
+        coordinator.setExcluded([.text("0")], forColumn: "id")
         XCTAssertFalse(coordinator.excludedValues.isEmpty)
 
         coordinator.switchTo(view: "filter_fixture", columns: [
@@ -279,11 +290,11 @@ final class FilterTests: XCTestCase {
         let coordinator = makeCoordinator()
 
         // Exclude ids 0 and 1, then sort ascending by id: row 0 should be id=2.
-        coordinator.setExcluded(["0", "1"], forColumn: "id")
+        coordinator.setExcluded([.text("0"), .text("1")], forColumn: "id")
         coordinator.toggleSort(columnSourceIndex: 0) // ascending
 
         XCTAssertEqual(coordinator.buildOrderByClause(), " ORDER BY \"id\" ASC")
-        XCTAssertEqual(coordinator.buildWhereClause(), " WHERE \"id\"::VARCHAR NOT IN ('0','1')")
+        XCTAssertEqual(coordinator.buildWhereClause(), " WHERE (\"id\" IS NULL OR \"id\"::VARCHAR NOT IN ('0','1'))")
         XCTAssertEqual(coordinator.totalRowCount, 23)
 
         coordinator.handleVisibleRows(first: 0, last: 5)
@@ -299,10 +310,10 @@ final class FilterTests: XCTestCase {
         // the sort's ORDER BY.
         coordinator.toggleSort(columnSourceIndex: 0) // ascending
         coordinator.toggleSort(columnSourceIndex: 0) // descending
-        coordinator.setExcluded(["24"], forColumn: "id")
+        coordinator.setExcluded([.text("24")], forColumn: "id")
 
         XCTAssertEqual(coordinator.buildOrderByClause(), " ORDER BY \"id\" DESC")
-        XCTAssertEqual(coordinator.buildWhereClause(), " WHERE \"id\"::VARCHAR NOT IN ('24')")
+        XCTAssertEqual(coordinator.buildWhereClause(), " WHERE (\"id\" IS NULL OR \"id\"::VARCHAR NOT IN ('24'))")
 
         coordinator.handleVisibleRows(first: 0, last: 5)
         spin(until: { coordinator.dataVersion >= 1 })
