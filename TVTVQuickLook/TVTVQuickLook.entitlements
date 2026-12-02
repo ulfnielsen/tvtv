@@ -20,20 +20,6 @@
 	<true/>
 
 	<!--
-	  Required for the WKWebView the preview renders into, even though it only
-	  loads a local HTML string. Without it, current macOS kills WebKit's GPU
-	  and WebContent helper processes at launch (the extension logs
-	  "GPUProcessProxy::gpuProcessExited: reason=Crash" and
-	  "processDidTerminateOrFailedToLaunch: reason=Crash"), and the preview
-	  comes up blank. Verified on macOS 27.2.1 by re-signing the v1.0.9
-	  extension with and without this key: only the copy with it reaches
-	  "didFinishLoadForFrame". The sibling TVMV Quick Look extension carries
-	  the same key.
-	-->
-	<key>com.apple.security.network.client</key>
-	<true/>
-
-	<!--
 	  Deliberately NO com.apple.security.temporary-exception.files.
 	  absolute-path.read-only. Quick Look issues a kernel-level sandbox
 	  extension token for the specific file it previews, so DuckDB and the
