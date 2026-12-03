@@ -104,6 +104,8 @@ Apple's Foundation but `internal` in swift-foundation. Those conversions are
 reimplemented via `description`/arithmetic. See
 `patches/duckdb-swift-linux.patch`. Recent C++ toolchains also need the
 bundled Thrift and FSST headers to include `<stdint.h>` directly.
+The bootstrap also replaces the wrapper's implementation-only C imports so
+optimized builds can read DuckDB result sets reliably.
 
 **2. Linux XCTest cannot discover `@MainActor` test methods.** It casts to
 `(Self) -> () throws -> ()`; an isolated method is a different type, and the run

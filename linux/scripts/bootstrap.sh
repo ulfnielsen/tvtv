@@ -42,6 +42,14 @@ if ! grep -Fxq '#include <stdint.h>' "$DUCKDB/Sources/Cduckdb/duckdb/third_party
     patch -d "$DUCKDB" -p1 --forward < "$LINUX/patches/duckdb-fsst-stdint.patch"
 fi
 
+# This Swift package has no library evolution. Implementation-only C imports
+# can produce inconsistent type layouts when optimized callers read results.
+while IFS= read -r -d '' source; do
+    if grep -Fxq '@_implementationOnly import Cduckdb' "$source"; then
+        sed -i 's/^@_implementationOnly import Cduckdb$/import Cduckdb/' "$source"
+    fi
+done < <(find "$DUCKDB/Sources/DuckDB" -name '*.swift' -type f -print0)
+
 echo "==> tvtv-vortex (Rust staticlib)"
 if command -v cargo >/dev/null 2>&1; then
     # Vortex support: VortexReader links libtvtv_vortex.a. The Linux targets use
