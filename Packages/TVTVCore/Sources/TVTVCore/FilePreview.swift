@@ -13,9 +13,12 @@ public struct FilePreview: Sendable {
     public struct Column: Sendable {
         public let name: String
         public let type: String
-        public init(name: String, type: String) {
+        public let label: String?
+
+        public init(name: String, type: String, label: String? = nil) {
             self.name = name
             self.type = type
+            self.label = label
         }
     }
 
@@ -82,10 +85,13 @@ public struct FilePreview: Sendable {
         guard let schema = try? connection.query("SELECT * FROM data LIMIT 0") else {
             throw PreviewError.underlying("Could not read schema.")
         }
+        let labels = ext == "parquet" ? ParquetColumnLabels.read(from: url) : [:]
         let columns: [Column] = (0..<Int(schema.columnCount)).map { index in
-            Column(
-                name: schema.columnName(at: DBInt(index)),
-                type: ColumnInfo.sqlTypeName(for: schema[DBInt(index)].underlyingDatabaseType))
+            let name = schema.columnName(at: DBInt(index))
+            return Column(
+                name: name,
+                type: ColumnInfo.sqlTypeName(for: schema[DBInt(index)].underlyingDatabaseType),
+                label: labels[name])
         }
 
         let totalRowCount: Int

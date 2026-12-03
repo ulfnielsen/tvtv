@@ -1,5 +1,5 @@
 import AppKit
-import TVTVCore
+@testable import TVTVCore
 
 @MainActor func check(_ condition: @autoclosure () -> Bool, _ message: String) {
     guard condition() else {
@@ -99,7 +99,17 @@ import TVTVCore
     }
     check(descendants(of: NSTextField.self, in: root).filter { $0.enclosingScrollView == nil }
         .map(\.stringValue) == ["Showing 200 of 250 rows · 9 columns"], "Missing footer or unexpected title bar")
+    check(header.frame.height == 28, "Unlabeled preview must keep its single-line header")
     print("PASS: native read-only table, bounded cells, fixed vertical header and aligned horizontal scroll")
+
+    load("labeled.parquet")
+    guard let labeled = descendants(of: GridTableHeaderView.self, in: root).first else {
+        preconditionFailure("Missing Parquet preview header")
+    }
+    check((0..<3).map { labeled.columnLabel(atDisplayIndex: $0) } == ["Subject Identifier", nil, "Âge à la visite"],
+          "Expected Parquet labels under their corresponding column names")
+    check(labeled.frame.height == 38, "Labeled preview header must have room for a second line")
+    print("PASS: Parquet labels in the shared preview header")
 
     load("empty.duckdb")
     let empty = tableView()
@@ -130,7 +140,7 @@ import TVTVCore
     discarded = nil
     check(wasReleased(), "A pending read must not retain its preview controller")
     waitFor("Released controller's request did not complete") { completions["discarded.tsv"] == 1 }
-    check(completions.count == 6 && completions.values.allSatisfy { $0 == 1 }, "Expected one completion per request")
+    check(completions.count == 7 && completions.values.allSatisfy { $0 == 1 }, "Expected one completion per request")
     print("PASS: main-thread completion, stale result suppression, completion after controller release")
 }
 

@@ -11,7 +11,7 @@ trap 'rm -rf "$build"' EXIT
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 swift=(xcrun --sdk macosx swiftc -target "$(uname -m)-apple-macosx14.0" -module-cache-path "$build/ModuleCache")
 core="$repo/Packages/TVTVCore/Sources/TVTVCore"
-"${swift[@]}" -module-name TVTVCore -parse-as-library -whole-module-optimization -emit-module \
+"${swift[@]}" -module-name TVTVCore -enable-testing -parse-as-library -whole-module-optimization -emit-module \
     -emit-module-path "$build/TVTVCore.swiftmodule" -emit-object \
     "$core/"{GridRowSource,GridTableView,GridTableHeaderView,GridContainerView,ColumnLayout,GridGeometry,RowClipboard,RowContentView,GrayRowView,MinimapOverlayView}.swift \
     "$fixtures/TVTVCore.swift" -o "$build/TVTVCore.o"

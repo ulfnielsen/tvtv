@@ -5,6 +5,13 @@ public struct FilePreview: Sendable {
     public struct Column: Sendable {
         public let name: String
         public let type: String
+        public let label: String?
+
+        public init(name: String, type: String, label: String? = nil) {
+            self.name = name
+            self.type = type
+            self.label = label
+        }
     }
 
     public let columns: [Column]
@@ -26,6 +33,11 @@ public struct FilePreview: Sendable {
                     [String(row), nil] + Array(repeating: String(repeating: "<&>", count: 2000), count: 7)
                 },
                 totalRowCount: 250)
+        case "labeled.parquet":
+            return FilePreview(columns: [Column(name: "id", type: "BIGINT", label: "Subject Identifier"),
+                                         Column(name: "sex", type: "VARCHAR"),
+                                         Column(name: "age", type: "BIGINT", label: "Âge à la visite")],
+                               rows: [["1", "F", "42"]], totalRowCount: 1)
         case "empty.duckdb":
             return FilePreview(columns: [Column(name: "empty", type: "BOOLEAN")], rows: [], totalRowCount: 0)
         case "slow.parquet":

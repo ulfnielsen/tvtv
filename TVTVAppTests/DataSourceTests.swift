@@ -113,6 +113,18 @@ final class DataSourceTests: XCTestCase {
         XCTAssertEqual(try queryCount("SELECT count(USUBJID) FROM data", connection: connection), 2)
     }
 
+    func testFilePreviewReadsEmbeddedParquetColumnLabels() throws {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("data/fixtures/derive-parquet-column-labels.parquet")
+
+        let preview = try FilePreview.load(url: url, rowCap: 1)
+
+        XCTAssertEqual(preview.columns.map(\.name), ["USUBJID", "AGE", "SEX", "XAGE"])
+        XCTAssertEqual(preview.columns.map(\.label), ["Unique Subject Identifier", "Age", nil, "Âge à la visite"])
+        XCTAssertEqual(preview.rows.count, 1)
+        XCTAssertEqual(preview.totalRowCount, 2)
+    }
+
     func testOpenParquetWithMalformedArrowSchemaFallsBackToNames() throws {
         let url = tempDirectory.appendingPathComponent("malformed-metadata.parquet")
         let database = try Database(store: .inMemory)
@@ -124,6 +136,11 @@ final class DataSourceTests: XCTestCase {
         XCTAssertEqual(opened.columns.map(\.name), ["id"])
         XCTAssertEqual(opened.columns.map(\.label), [nil])
         XCTAssertEqual(try queryCount("SELECT id FROM data", connection: connection), 42)
+
+        let preview = try FilePreview.load(url: url)
+        XCTAssertEqual(preview.columns.map(\.name), ["id"])
+        XCTAssertEqual(preview.columns.map(\.label), [nil])
+        XCTAssertEqual(preview.rows, [["42"]])
     }
 
     /// Small synthetic Vortex fixture shipped in every checkout.
@@ -230,6 +247,7 @@ final class DataSourceTests: XCTestCase {
         let preview = try FilePreview.load(url: fileURL, rowCap: 100)
 
         XCTAssertEqual(preview.columns.map(\.name), ["id", "v"])
+        XCTAssertEqual(preview.columns.map(\.label), [nil, nil])
         XCTAssertEqual(preview.rows.count, 100)          // capped at rowCap
         XCTAssertEqual(preview.totalRowCount, 500)
         XCTAssertTrue(preview.truncated)

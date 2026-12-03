@@ -62,8 +62,12 @@ final class PreviewViewController: NSViewController, QLPreviewingController {
         let source = PreviewRows(preview)
         let layout = ColumnLayout(columnNames: source.columns)
         let grid = GridTableView(rowStore: source, columnLayout: layout, showsMinimap: false)
+        let labels = preview.columns.enumerated().reduce(into: [Int: String]()) { labels, item in
+            labels[item.offset] = item.element.label
+        }
         let header = GridTableHeaderView(columnLayout: layout, columnNames: source.columns,
-                                         columnTypes: preview.columns.map(\.type), allowsColumnInteraction: false)
+                                         columnTypes: preview.columns.map(\.type), columnLabels: labels,
+                                         allowsColumnInteraction: false)
         let container = GridContainerView()
         container.install(header: header, grid: grid)
         container.translatesAutoresizingMaskIntoConstraints = false
