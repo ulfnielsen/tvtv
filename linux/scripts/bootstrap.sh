@@ -33,6 +33,15 @@ else
     echo "    already patched, skipping"
 fi
 
+# These headers must include their fixed-width integer declarations directly. Recent
+# Linux C++ headers no longer expose them through the unrelated includes.
+if ! grep -Fxq '#include <stdint.h>' "$DUCKDB/Sources/Cduckdb/duckdb/third_party/thrift/thrift/Thrift.h"; then
+    patch -d "$DUCKDB" -p1 --forward < "$LINUX/patches/duckdb-thrift-stdint.patch"
+fi
+if ! grep -Fxq '#include <stdint.h>' "$DUCKDB/Sources/Cduckdb/duckdb/third_party/fsst/libfsst.hpp"; then
+    patch -d "$DUCKDB" -p1 --forward < "$LINUX/patches/duckdb-fsst-stdint.patch"
+fi
+
 echo "==> tvtv-vortex (Rust staticlib)"
 if command -v cargo >/dev/null 2>&1; then
     # Vortex support: VortexReader links libtvtv_vortex.a. The Linux targets use
@@ -47,5 +56,5 @@ python3 "$LINUX/scripts/adapt-tests.py"
 
 echo
 echo "Bootstrap complete. Next:"
-echo "    cd linux && swift test                       # 143 tests"
-echo "    cd linux && swift build -c release          # builds tvtv-linux"
+echo "    cd linux && swift test                       # shared core tests"
+echo "    cd linux && swift build -c release          # builds tvtv-gtk and tvtv-linux"

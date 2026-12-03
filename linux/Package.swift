@@ -28,6 +28,7 @@ let package = Package(
                 // AppKit view layer -- to be replaced by the GTK4 port.
                 "DataGrid.swift",
                 "GrayRowView.swift",
+                "GridContainerView.swift",
                 "GridTableHeaderView.swift",
                 "GridTableView.swift",
                 "MinimapOverlayView.swift",

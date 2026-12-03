@@ -31,7 +31,7 @@ final class AppModel {
 
     /// Alias view named after the current file (e.g. `clinical_like`), so the
     /// SQL editor can reference the current table by file name as well as by
-    /// `data`. `nil` when the file name sanitizes to `data`.
+    /// `data`. Nil until a file opens successfully.
     private(set) var currentTableAlias: String?
 
     /// True once a file has been opened and a view handed to the coordinator.
@@ -69,8 +69,19 @@ final class AppModel {
     /// `Bool` toggle would need the caller to remember to reset it first).
     var focusSearchToken: Int = 0
 
+    /// Presented by the Edit menu's Go to Row command (⌥⌘G).
+    var showGoToRow = false
+
     /// Extensions the open panel / drop flow accept.
-    static let openableExtensions = ["parquet", "csv", "tsv", "duckdb", "db"]
+    nonisolated static var openableExtensions: [String] { DataSource.openableExtensions }
+
+    /// CDISC metadata of the current file when it is Dataset-JSON — what
+    /// `save`/`saveAs` re-serialize verbatim. `nil` for every other format.
+    private(set) var datasetJSONMetadata: DatasetJSON.Metadata?
+
+    /// The temp parquet backing `data` for conversion-based formats (Vortex,
+    /// Dataset-JSON); deleted when the next open supersedes it.
+    private var tempParquetURL: URL?
 
     init() {
         // In-memory DuckDB. Connecting to an in-memory store is a
@@ -87,20 +98,23 @@ final class AppModel {
     /// resulting `data` view. Errors surface via `errorMessage`.
     func open(url: URL) {
         do {
-            // Drop the previous file's alias view so it doesn't linger pointing
-            // at the now-replaced `data` (the alias name is a sanitized
-            // identifier — letters/digits/`_` — so no escaping is needed).
-            if let old = currentTableAlias {
-                try? connection.execute("DROP VIEW IF EXISTS \"\(old)\"")
-            }
-            let opened = try DataSource.open(url: url, connection: connection)
+            let opened = try DataSource.open(url: url, connection: connection,
+                                             replacingAlias: currentTableAlias)
             coordinator.switchTo(view: opened.viewName, columns: opened.columns)
+            // The previous open's temp parquet (if any) is now unreferenced.
+            if let old = tempParquetURL {
+                try? FileManager.default.removeItem(at: old)
+            }
+            tempParquetURL = opened.tempParquetURL
+            datasetJSONMetadata = opened.datasetJSON
             currentFileName = url.lastPathComponent
             currentFileURL = url
             currentTableAlias = opened.tableAlias
             openedColumns = opened.columns
             hasData = true
-            errorMessage = nil
+            // A successful open clears the banner — unless the open itself
+            // has something to warn about (e.g. records mismatch).
+            errorMessage = opened.warning
             // A newly-opened file supersedes any SQL editor state from the
             // previous file.
             showSQL = false
@@ -164,25 +178,6 @@ final class AppModel {
         open(url: url)
     }
 
-    /// Export the currently-shown view to a CSV via a save panel (toolbar
-    /// Export). Uses DuckDB's `COPY … TO … (FORMAT CSV, HEADER)`.
-    func exportCSV() {
-        guard hasData else { return }
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [UTType.commaSeparatedText]
-        let base = (currentFileName as NSString?)?.deletingPathExtension ?? "export"
-        panel.nameFieldStringValue = "\(base).csv"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        let view = coordinator.isQueryResult ? DataGridCoordinator.queryResultView : DataSource.viewName
-        let escapedPath = url.path.replacingOccurrences(of: "'", with: "''")
-        do {
-            try connection.execute(
-                "COPY (SELECT * FROM \"\(view)\") TO '\(escapedPath)' (FORMAT CSV, HEADER)")
-        } catch {
-            errorMessage = "Export failed: \((error as? LocalizedError)?.errorDescription ?? "\(error)")"
-        }
-    }
-
     /// Attach another file as an additional named view (toolbar Attach), so it
     /// can be referenced (e.g. joined) from the SQL editor. The view is
     /// named after the file's base name (sanitized); on success the SQL editor
@@ -192,7 +187,7 @@ final class AppModel {
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        panel.allowedContentTypes = Self.openableExtensions.compactMap {
+        panel.allowedContentTypes = DataSource.attachableExtensions.compactMap {
             UTType(filenameExtension: $0)
         }
         guard panel.runModal() == .OK, let url = panel.url else { return }
@@ -230,43 +225,60 @@ final class AppModel {
     }
 
     /// Write the edited table back over the original file (⌘S). Supported for
-    /// parquet/csv/tsv; for other formats, points the user at Save As.
+    /// parquet/csv/tsv/Dataset-JSON; for other formats, points at Save As.
     func save() {
         guard coordinator.isEditing, let url = currentFileURL else { return }
-        guard let options = Self.copyOptions(forExtension: url.pathExtension.lowercased()) else {
-            errorMessage = "Saving edits back to .\(url.pathExtension) isn't supported — use Save As to write a .parquet or .csv copy."
-            return
-        }
-        if writeEdits(toPath: url.path, options: options) {
+        if writeData(from: DataGridCoordinator.editView, to: url) {
             coordinator.markSaved()
-            errorMessage = nil
         }
     }
 
-    /// Write the edited table to a new file chosen via a save panel (⌘⇧S).
+    /// Write the opened file, edited table, or SQL result to a new file (⌘⇧S).
+    /// Dataset-JSON targets are offered for the file and its edits, whose
+    /// columns still match the original CDISC metadata.
     func saveAs() {
-        guard coordinator.isEditing else { return }
+        guard hasData else { return }
         let panel = NSSavePanel()
-        panel.allowedContentTypes = [UTType(filenameExtension: "parquet"), .commaSeparatedText].compactMap { $0 }
+        var types = [UTType(filenameExtension: "parquet"), .commaSeparatedText]
+        if datasetJSONMetadata != nil && !coordinator.isQueryResult {
+            types += [.json, UTType(filenameExtension: "ndjson")]
+        }
+        panel.allowedContentTypes = types.compactMap { $0 }
         let base = (currentFileName as NSString?)?.deletingPathExtension ?? "export"
-        panel.nameFieldStringValue = "\(base)-edited.parquet"
+        let defaultExtension = datasetJSONMetadata != nil && !coordinator.isQueryResult
+            ? (currentFileURL?.pathExtension.lowercased() ?? "parquet") : "parquet"
+        let suffix = coordinator.isEditing ? "-edited" : "-copy"
+        panel.nameFieldStringValue = "\(base)\(suffix).\(defaultExtension)"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        guard let options = Self.copyOptions(forExtension: url.pathExtension.lowercased()) else {
-            errorMessage = "Save As supports .parquet or .csv."
-            return
-        }
-        if writeEdits(toPath: url.path, options: options) {
-            coordinator.markSaved()
-            errorMessage = nil
-        }
+        _ = saveAs(to: url)
     }
 
-    /// `COPY (SELECT * FROM data_edit) TO 'path' <options>`. Returns success.
-    private func writeEdits(toPath path: String, options: String) -> Bool {
-        let escaped = path.replacingOccurrences(of: "'", with: "''")
+    /// Non-interactive save path shared by the menu and toolbar.
+    @discardableResult
+    func saveAs(to url: URL) -> Bool {
+        guard hasData else { return false }
+        // A file-backed view must not be overwritten while COPY is reading it.
+        guard coordinator.isEditing || url.standardizedFileURL != currentFileURL?.standardizedFileURL else {
+            errorMessage = "Choose a different file for Save As, or enable editing to save changes to the original."
+            return false
+        }
+        let view = coordinator.isEditing ? DataGridCoordinator.editView
+            : coordinator.isQueryResult ? DataGridCoordinator.queryResultView : DataSource.viewName
+        guard writeData(from: view, to: url) else { return false }
+        if coordinator.isEditing {
+            coordinator.markSaved()
+        }
+        return true
+    }
+
+    private func writeData(from view: String, to url: URL) -> Bool {
         do {
-            try connection.execute(
-                "COPY (SELECT * FROM \"\(DataGridCoordinator.editView)\") TO '\(escaped)' \(options)")
+            try DataSource.write(view: view, metadata: coordinator.isQueryResult ? nil : datasetJSONMetadata,
+                                 connection: connection, to: url, editRowKey: coordinator.editRowKey)
+            errorMessage = nil
+            if url == currentFileURL, ["json", "ndjson"].contains(url.pathExtension.lowercased()) {
+                refreshDatasetJSONBackingSnapshot()
+            }
             return true
         } catch {
             errorMessage = "Save failed: \((error as? LocalizedError)?.errorDescription ?? "\(error)")"
@@ -274,15 +286,23 @@ final class AppModel {
         }
     }
 
-    /// DuckDB COPY options for a writable extension, or nil if unsupported.
-    private static func copyOptions(forExtension ext: String) -> String? {
-        switch ext {
-        case "parquet": return "(FORMAT PARQUET)"
-        case "csv": return "(FORMAT CSV, HEADER)"
-        case "tsv": return "(FORMAT CSV, HEADER, DELIMITER '\t')"
-        default: return nil
+    /// Rotate the temp parquet behind `data` to a snapshot of the just-saved
+    /// edit table (see `DataSource.refreshTranscodedDataView`). On failure the
+    /// save itself stands — surface the staleness instead of failing.
+    private func refreshDatasetJSONBackingSnapshot() {
+        guard let key = coordinator.editRowKey else { return }
+        do {
+            let fresh = try DataSource.refreshTranscodedDataView(
+                fromEditTable: DataGridCoordinator.editView, connection: connection, rowKeyColumn: key)
+            if let old = tempParquetURL {
+                try? FileManager.default.removeItem(at: old)
+            }
+            tempParquetURL = fresh
+        } catch {
+            errorMessage = "Saved, but the on-screen copy may be stale — use Reload to re-read the file."
         }
     }
+
 }
 
 struct ContentView: View {
@@ -294,8 +314,10 @@ struct ContentView: View {
     /// the two (see that property's doc); the `.onChange` below is the other
     /// half of the bridge.
     @FocusState private var searchFieldFocused: Bool
+    @State private var pendingRowJump: Int?
 
     var body: some View {
+        @Bindable var model = model
         ZStack {
             if model.hasData {
                 // The SQL panel is a `.safeAreaInset` above the grid rather
@@ -309,6 +331,9 @@ struct ContentView: View {
                                 .frame(height: 200)
                         }
                     }
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        statusBar
+                    }
             } else {
                 emptyState
             }
@@ -321,6 +346,11 @@ struct ContentView: View {
             }
         }
         .navigationTitle(model.currentFileName ?? "TVTV")
+        .sheet(isPresented: $model.showGoToRow, onDismiss: finishRowJump) {
+            GoToRowSheet(rowCount: model.coordinator.totalRowCount) { row in
+                pendingRowJump = row
+            }
+        }
         // ⌘F ("Find", `TVTVApp.swift`'s `.commands`) bumps
         // `model.focusSearchToken`; react by moving focus to the search
         // field, whether or not the SQL editor panel happens to be open —
@@ -338,15 +368,15 @@ struct ContentView: View {
                     Button { model.attachFile() } label: {
                         Image(systemName: "plus.rectangle.on.folder")
                     }
-                    .help("Attach another file as a table")
+                    .help("Attach a Parquet, CSV, TSV, or Dataset-JSON file as a table")
                     Button { model.reload() } label: {
                         Image(systemName: "arrow.clockwise")
                     }
                     .help("Reload the current file")
-                    Button { model.exportCSV() } label: {
+                    Button { model.saveAs() } label: {
                         Image(systemName: "square.and.arrow.down")
                     }
-                    .help("Export to CSV")
+                    .help("Save As… (⇧⌘S) — Parquet or CSV")
                     Button {
                         model.setEditing(!model.coordinator.isEditing)
                     } label: {
@@ -403,6 +433,7 @@ struct ContentView: View {
         return HStack(spacing: 6) {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(.secondary)
+            searchColumnMenu
             TextField("Find in loaded rows…", text: Binding(
                 get: { coordinator.searchTerm },
                 set: { coordinator.searchTerm = $0 }
@@ -450,6 +481,76 @@ struct ContentView: View {
         .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
     }
 
+    private var searchColumnMenu: some View {
+        let coordinator = model.coordinator
+        let columns = coordinator.searchableColumns
+        let selectedName = columns.first { $0.sourceIndex == coordinator.searchColumnIndex }?.name
+        return Menu {
+            Picker("Search column", selection: Binding(
+                get: { coordinator.searchColumnIndex },
+                set: { coordinator.setSearchColumn($0) }
+            )) {
+                Text("All Columns").tag(nil as Int?)
+                ForEach(columns, id: \.sourceIndex) { column in
+                    Text(column.label.map { "\(column.name) — \($0)" } ?? column.name)
+                        .tag(column.sourceIndex as Int?)
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            Text(selectedName ?? "All Columns")
+                .lineLimit(1)
+                .frame(maxWidth: 100)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("Choose which column to search in loaded rows")
+        .accessibilityLabel("Search column: \(selectedName ?? "All Columns")")
+    }
+
+    // MARK: Status bar
+    //
+    // Row count, current display position and selection count. Uses
+    // `.safeAreaInset` because the AppKit grid composites over plain siblings.
+    private var statusBar: some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 0) {
+                Text(rowCountLabel)
+                if let row = model.coordinator.currentRowNumber {
+                    Text("  ·  Row \(row.formatted())")
+                }
+                if model.coordinator.selectedRowCount > 0 {
+                    Text("  ·  \(model.coordinator.selectedRowCount.formatted()) selected")
+                }
+                Spacer()
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+        }
+        .background(.bar)
+    }
+
+    private func finishRowJump() {
+        guard let row = pendingRowJump else { return }
+        pendingRowJump = nil
+        // Wait for the sheet to release keyboard focus before handing it to the grid.
+        model.coordinator.goToRow(row)
+    }
+
+    private var rowCountLabel: String {
+        let coordinator = model.coordinator
+        let shown = coordinator.totalRowCount
+        let noun = coordinator.isQueryResult ? "result rows" : (shown == 1 ? "row" : "rows")
+        if !coordinator.excludedValues.isEmpty, coordinator.unfilteredRowCount != shown {
+            return "\(shown.formatted()) of \(coordinator.unfilteredRowCount.formatted()) \(noun)"
+        }
+        return "\(shown.formatted()) \(noun)"
+    }
+
     private var matchCountLabel: String {
         let coordinator = model.coordinator
         guard coordinator.matchCount > 0 else { return "0 of 0" }
@@ -463,7 +564,7 @@ struct ContentView: View {
                 .foregroundStyle(.secondary)
             Text("Open a file to view it")
                 .font(.title2)
-            Text("Drag a .parquet, .csv, .tsv, or .duckdb file here — or use File ▸ Open.")
+            Text("Drag a Parquet, CSV, TSV, DuckDB, Vortex, or Dataset-JSON file here — or use File ▸ Open.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
             Button("Open…") { model.openViaPanel() }
@@ -493,5 +594,48 @@ struct ContentView: View {
             Task { @MainActor in model.open(url: url) }
         }
         return true
+    }
+}
+
+private struct GoToRowSheet: View {
+    let rowCount: Int
+    let onGo: (Int) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var rowFieldFocused: Bool
+    @State private var input = ""
+
+    private var rowNumber: Int? {
+        guard let number = Int(input.trimmingCharacters(in: .whitespacesAndNewlines)),
+              number > 0, number <= rowCount else { return nil }
+        return number
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Go to Row").font(.headline)
+            Text("Enter a row number from 1 to \(rowCount.formatted()).")
+                .foregroundStyle(.secondary)
+            TextField("Row number", text: $input)
+                .focused($rowFieldFocused)
+                .onSubmit(submit)
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Go", action: submit)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(rowNumber == nil)
+            }
+        }
+        .defaultFocus($rowFieldFocused, true)
+        .padding(20)
+        .frame(width: 320)
+    }
+
+    private func submit() {
+        guard let rowNumber else { return }
+        onGo(rowNumber)
+        dismiss()
     }
 }

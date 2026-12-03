@@ -18,7 +18,6 @@ import TVTVCore
 // intercell gap, so the row PITCH is 22 and content occupies the top 20.
 let rowHeight: Double = 20
 let rowPitch: Double = Double(GridTableView.rowHeight + GridTableView.intercellSpacingHeight)
-let headerHeight: Double = 28
 let cellPad: Double = 4              // RowContentView's textRect inset
 let resizeZone: Double = Double(GridTableHeaderView.resizeHitZone)
 // Header gutter: [sort glyph][filter glyph] then a gap, then the label.
@@ -63,9 +62,10 @@ final class App {
     var editButton: UnsafeMutablePointer<GtkWidget>?
     // Inline cell editor
     var editPopover: UnsafeMutablePointer<GtkWidget>?
-    var editEntry: UnsafeMutablePointer<GtkWidget>?
-    var editingCell: (row: Int, displayColumn: Int)?
+    var editingCell: (row: Int, sourceColumn: Int, generation: Int)?
     var fileURL: URL?
+    var openedFile: DataSource.Opened?
+    var temporaryParquet: URL?
     var sqlEntry: UnsafeMutablePointer<GtkWidget>?
     var completionPopover: UnsafeMutablePointer<GtkWidget>?
     var completionSuggestions: [String] = []
@@ -75,11 +75,22 @@ final class App {
     var sourceColumns: [ColumnInfo] = []
     var drawnRows = 0
     var searchEntry: UnsafeMutablePointer<GtkWidget>?
+    var searchColumnPicker: UnsafeMutablePointer<GtkWidget>?
+    var searchColumns: [ColumnInfo] = []
+    var updatingSearchPicker = false
     var statusLabel: UnsafeMutablePointer<GtkWidget>?
+    var rowStatusLabel: UnsafeMutablePointer<GtkWidget>?
+    var noticeLabel: UnsafeMutablePointer<GtkWidget>?
+    var jumpButton: UnsafeMutablePointer<GtkWidget>?
+    var jumpPopover: UnsafeMutablePointer<GtkWidget>?
+    var attachedViews: [String] = []
+    var selectionAnchor: Int?
+    weak var hookedGrid: GridTableView?
     // Quick-filter popover state
     var filterPopover: UnsafeMutablePointer<GtkWidget>?
     var filterColumnName: String?
-    var filterChecks: [(value: String, button: UnsafeMutablePointer<GtkWidget>?)] = []
+    var filterRequestID = 0
+    var filterChecks: [(value: FilterValue, button: UnsafeMutablePointer<GtkWidget>)] = []
 
     let connection: Connection
 
@@ -91,6 +102,12 @@ final class App {
     var layout: ColumnLayout? { coordinator.headerView?.columnLayout }
     var names: [String] { coordinator.headerView?.columnNames ?? [] }
     var store: RowStore? { coordinator.gridView?.rowStore }
+    var headerHeight: Double { coordinator.headerView?.columnLabels.isEmpty != false ? 28 : 38 }
+    var displayedView: String { coordinator.isEditing ? DataGridCoordinator.editView : currentViewName }
+    var completionTables: [String] {
+        [sourceView] + (openedFile?.tableAlias.map { [$0] } ?? []) + attachedViews
+            + (coordinator.isQueryResult ? [DataGridCoordinator.queryResultView] : [])
+    }
     var sortIndicator: (sourceIndex: Int, ascending: Bool)? {
         coordinator.headerView?.sortIndicator
     }
@@ -162,11 +179,96 @@ final class App {
     /// Re-attaches the repaint hook; the coordinator builds a NEW GridTableView
     /// on every sort/filter, so this must run after each rebuild.
     func attachHooks() {
-        coordinator.gridView?.onReloadVisible = { [weak self] in
+        guard let grid = coordinator.gridView, hookedGrid !== grid else { return }
+        hookedGrid = grid
+        selectionAnchor = nil
+        lastReportedRange = nil
+        lastSeenRange = nil
+        pendingRange = nil
+        settledRange = nil
+        grid.firstVisibleDisplayRow = firstRow
+        grid.onReloadVisible = { [weak self] in
             guard let self else { return }
             self.updateStatus()
             self.redraw()
         }
+        grid.onScrollToRow = { [weak self] in
+            guard let self else { return }
+            self.scrollTo(row: $0, height: self.viewportHeight)
+        }
+        grid.onScrollToColumn = { [weak self] in self?.revealColumn($0) }
+        grid.onFocus = { [weak self] in
+            if let area = self?.area { gtk_widget_grab_focus(area) }
+        }
+    }
+
+    func resetView() {
+        filterRequestID += 1
+        if let popover = filterPopover {
+            gtk_widget_unparent(popover)
+            filterPopover = nil
+            filterChecks = []
+        }
+        firstRow = 0
+        scrollX = 0
+        attachHooks()
+        gtk_adjustment_set_value(vadj, 0)
+        gtk_adjustment_set_value(hadj, 0)
+        syncAdjustments()
+        syncSearchPicker()
+        if let searchEntry { gtk_editable_set_text(OpaquePointer(searchEntry), "") }
+        updateTitle()
+        updateToolbar()
+        updateStatus()
+        redraw()
+    }
+
+    func syncSearchPicker() {
+        guard let searchColumnPicker else { return }
+        updatingSearchPicker = true
+        searchColumns = coordinator.searchableColumns
+        let model = gtk_string_list_new(nil)
+        gtk_string_list_append(model, "All columns")
+        for column in searchColumns { gtk_string_list_append(model, column.name) }
+        let picker = OpaquePointer(searchColumnPicker)
+        gtk_drop_down_set_model(picker, model)
+        if let model { g_object_unref(UnsafeMutableRawPointer(model)) }
+        gtk_drop_down_set_selected(picker, 0)
+        gtk_widget_set_sensitive(searchColumnPicker, searchColumns.isEmpty ? 0 : 1)
+        updatingSearchPicker = false
+    }
+
+    func revealColumn(_ display: Int) {
+        guard let layout, let hadj else { return }
+        let left = Double(layout.xPosition(displayIndex: display))
+        let right = left + Double(layout.displayWidths[display])
+        if left < scrollX || right - left > viewportWidth {
+            gtk_adjustment_set_value(hadj, left)
+        } else if right > scrollX + viewportWidth {
+            gtk_adjustment_set_value(hadj, right - viewportWidth)
+        }
+    }
+
+    func select(row: Int, extending: Bool, toggling: Bool = false) {
+        guard let grid = coordinator.gridView else { return }
+        let anchor = extending ? (selectionAnchor ?? grid.selectedRowIndex ?? row) : row
+        var rows = toggling ? grid.selectedRowIndexes : IndexSet(integersIn: min(anchor, row)...max(anchor, row))
+        if toggling {
+            if rows.contains(row) { rows.remove(row) } else { rows.insert(row) }
+        }
+        selectionAnchor = anchor
+        grid.setSelection(rows, current: rows.contains(row) ? row : rows.last)
+    }
+
+    func navigate(to row: Int, extending: Bool, byPage: Bool = false) {
+        guard let grid = coordinator.gridView, grid.rowStore.totalRowCount > 0 else { return }
+        let target = min(max(0, row), grid.rowStore.totalRowCount - 1)
+        if byPage, let current = grid.selectedRowIndex,
+           (firstRow..<(firstRow + visibleRowCount(height: viewportHeight))).contains(current) {
+            scrollBy(rows: target - current, height: viewportHeight)
+        }
+        select(row: target, extending: extending)
+        scrollTo(row: target, height: viewportHeight)
     }
 
     func visibleRowCount(height: Double) -> Int {
@@ -218,35 +320,59 @@ final class App {
                              "TVTV \u{2014} \(name) \u{2014} \(rows) rows\(dirty)")
     }
 
-    /// COPY the edit table over a path, mirroring AppModel.writeEdits.
-    func writeEdits(toPath path: String) -> String? {
-        guard let options = App.copyOptions(forExtension:
-                URL(fileURLWithPath: path).pathExtension.lowercased()) else {
-            return "saving to .\(URL(fileURLWithPath: path).pathExtension) isn't supported "
-                 + "(parquet, csv, tsv)"
+    func save(to url: URL) -> String? {
+        guard store != nil else { return "Open a file before saving." }
+        let replacingFile = url.resolvingSymlinksInPath().standardizedFileURL
+            == fileURL?.resolvingSymlinksInPath().standardizedFileURL
+        guard !replacingFile || coordinator.isEditing else {
+            return "Choose a different file for Save As, or enable editing to save changes to the original."
         }
-        let escaped = path.replacingOccurrences(of: "'", with: "''")
         do {
-            try connection.execute(
-                "COPY (SELECT * FROM \"\(DataGridCoordinator.editView)\") TO '\(escaped)' \(options)")
-            coordinator.markSaved()
-            updateTitle()
-            return nil
+            try DataSource.write(view: displayedView,
+                                 metadata: coordinator.isQueryResult ? nil : openedFile?.datasetJSON,
+                                 connection: connection, to: url, editRowKey: coordinator.editRowKey)
         } catch {
-            return "save failed: \(error)"
+            return "Save failed: \(error.localizedDescription)"
         }
+        if coordinator.isEditing { coordinator.markSaved() }
+        updateTitle()
+        showNotice(nil)
+        if replacingFile, openedFile?.datasetJSON != nil, let key = coordinator.editRowKey {
+            do {
+                let fresh = try DataSource.refreshTranscodedDataView(fromEditTable: DataGridCoordinator.editView,
+                                                                     connection: connection, rowKeyColumn: key)
+                replaceTemporary(with: fresh)
+            } catch {
+                showNotice("Saved. Use Reload to refresh the on-screen copy.")
+            }
+        }
+        return nil
     }
 
-    static func copyOptions(forExtension ext: String) -> String? {
-        switch ext {
-        case "parquet": return "(FORMAT PARQUET)"
-        case "csv": return "(FORMAT CSV, HEADER)"
-        case "tsv": return "(FORMAT CSV, HEADER, DELIMITER '\t')"
-        default: return nil
+    func replaceTemporary(with url: URL?) {
+        if let temporaryParquet { try? FileManager.default.removeItem(at: temporaryParquet) }
+        temporaryParquet = url
+    }
+
+    func showNotice(_ message: String?) {
+        if let noticeLabel {
+            gtk_label_set_text(OpaquePointer(noticeLabel), message ?? "")
+            gtk_widget_set_visible(noticeLabel, message == nil ? 0 : 1)
         }
     }
 
     func updateStatus() {
+        if let jumpButton { gtk_widget_set_sensitive(jumpButton, coordinator.totalRowCount > 0 ? 1 : 0) }
+        if let rowStatusLabel {
+            let count = coordinator.totalRowCount
+            let unfiltered = coordinator.unfilteredRowCount
+            let rows = count == unfiltered ? "\(count.formatted()) rows" : "\(count.formatted()) of \(unfiltered.formatted()) rows"
+            let current = coordinator.gridView?.selectedRowIndex ?? firstRow
+            let location = count > 0 ? "Row \((current + 1).formatted())  ·  " : ""
+            let selected = coordinator.selectedRowCount
+            let selection = selected > 1 ? "  ·  \(selected.formatted()) selected" : ""
+            gtk_label_set_text(OpaquePointer(rowStatusLabel), store == nil ? "No file open" : location + rows + selection)
+        }
         guard let statusLabel else { return }
         let text: String
         if coordinator.searchTermLower.isEmpty {
@@ -267,22 +393,17 @@ final class App {
     /// upper - page_size), so a stale page_size lets the user scroll past the
     /// end vertically and past the content horizontally.
     func syncAdjustments() {
-        guard let store, let layout, viewportHeight > 0 else {
+        guard let store, let layout, let vadj, let hadj, viewportHeight > 0 else {
             // No file open: there is nothing to scroll in either direction.
             setVisible(vScrollbar, false)
             setVisible(hScrollbar, false)
             return
         }
         let rows = Double(visibleRowCount(height: viewportHeight))
-        gtk_adjustment_set_upper(vadj, Double(store.totalRowCount))
-        gtk_adjustment_set_page_size(vadj, rows)
-        gtk_adjustment_set_page_increment(vadj, max(1, rows - 1))
-        gtk_adjustment_set_step_increment(vadj, 1)
-
-        gtk_adjustment_set_upper(hadj, Double(layout.totalContentWidth))
-        gtk_adjustment_set_page_size(hadj, viewportWidth)
-        gtk_adjustment_set_page_increment(hadj, max(1, viewportWidth - 20))
-        gtk_adjustment_set_step_increment(hadj, 20)
+        let total = Double(store.totalRowCount)
+        let width = Double(layout.totalContentWidth)
+        gtk_adjustment_configure(vadj, Double(firstRow), 0, total, 1, rows, min(rows, total))
+        gtk_adjustment_configure(hadj, scrollX, 0, width, 20, max(1, viewportWidth - 20), min(viewportWidth, width))
 
         clampFirstRow(height: viewportHeight)
 
@@ -293,8 +414,8 @@ final class App {
         // re-allocates the drawing area, which re-emits "resize" and calls
         // straight back in here. Writing unconditionally is an infinite layout
         // loop that starves the main loop and the window never maps.
-        setVisible(vScrollbar, Double(store.totalRowCount) > rows)
-        setVisible(hScrollbar, Double(layout.totalContentWidth) > viewportWidth)
+        setVisible(vScrollbar, total > rows)
+        setVisible(hScrollbar, width > viewportWidth)
     }
 
     private func setVisible(_ widget: UnsafeMutablePointer<GtkWidget>?, _ wanted: Bool) {
@@ -411,6 +532,7 @@ let drawFunc: @convention(c) (UnsafeMutablePointer<GtkDrawingArea>?, OpaquePoint
         let w = Double(width)
         let h = Double(height)
         let dx = -app.scrollX
+        let headerHeight = app.headerHeight
 
         setColor(cr, 1, 1, 1)
         cairo_rectangle(cr, 0, 0, w, h)
@@ -419,12 +541,18 @@ let drawFunc: @convention(c) (UnsafeMutablePointer<GtkDrawingArea>?, OpaquePoint
         let text = pango_cairo_create_layout(cr)
         let font = pango_font_description_from_string("Monospace 10")
         pango_layout_set_font_description(text, font)
+        pango_layout_set_single_paragraph_mode(text, 1)
+        pango_layout_set_text(text, "0", -1)
+        var asciiAdvance: Int32 = 0
+        pango_layout_get_size(text, &asciiAdvance, nil)
+        let glyphWidth = CGFloat(asciiAdvance) / CGFloat(pangoScale)
+        let selected = app.coordinator.gridView?.selectedRowIndexes ?? IndexSet()
 
         // Only the columns actually on screen, via the tested ColumnLayout.
         let xRange = CGFloat(app.scrollX)...CGFloat(app.scrollX + w)
         let visibleColumns = columns.columns(intersecting: xRange)
         app.clampFirstRow(height: h)
-        let rowsPerPage = app.visibleRowCount(height: h) + 1
+        let rowsPerPage = max(0, Int(ceil((h - headerHeight) / rowPitch)))
         let first = app.firstRow
         let last = min(first + rowsPerPage, app.store?.totalRowCount ?? 0)
         // NOTE: page loads are deliberately NOT requested here. Requesting on
@@ -437,7 +565,11 @@ let drawFunc: @convention(c) (UnsafeMutablePointer<GtkDrawingArea>?, OpaquePoint
 
         var y = headerHeight
         for index in first..<max(first, last) {
-            if index % 2 == 1 {
+            if selected.contains(index) {
+                setColor(cr, 0.83, 0.90, 0.99)
+                cairo_rectangle(cr, 0, y, w, rowPitch)
+                cairo_fill(cr)
+            } else if index % 2 == 1 {
                 setColor(cr, cBanding.0, cBanding.1, cBanding.2)
                 cairo_rectangle(cr, 0, y, w, rowHeight)
                 cairo_fill(cr)
@@ -454,7 +586,8 @@ let drawFunc: @convention(c) (UnsafeMutablePointer<GtkDrawingArea>?, OpaquePoint
                     // Search highlight painted UNDER the text; the focused
                     // match wins over "some other match in this row", exactly
                     // as RowContentView does.
-                    if !term.isEmpty {
+                    let scope = app.coordinator.searchColumnIndex
+                    if !term.isEmpty, scope == nil || scope == source {
                         var fill: (Double, Double, Double)?
                         if current?.row == index && current?.col == source {
                             fill = (1.0, 0.72, 0.30)
@@ -479,7 +612,9 @@ let drawFunc: @convention(c) (UnsafeMutablePointer<GtkDrawingArea>?, OpaquePoint
                         value = t
                     }
                     setColor(cr, cLabel.0, cLabel.1, cLabel.2)
-                    showText(cr, text, value, cellX + cellPad, y, cellW - cellPad * 2)
+                    let textWidth = cellW - cellPad * 2
+                    let displayText = CellDisplayText.prefix(value, width: textWidth, asciiAdvance: glyphWidth)
+                    showText(cr, text, displayText, cellX + cellPad, y, textWidth)
                 }
             }
             y += rowPitch
@@ -508,6 +643,7 @@ let drawFunc: @convention(c) (UnsafeMutablePointer<GtkDrawingArea>?, OpaquePoint
 
         let names = app.names
         let types = app.coordinator.headerView?.columnTypes ?? []
+        let columnLabels = app.coordinator.headerView?.columnLabels ?? [:]
         let indicator = app.sortIndicator
         let filtered = app.coordinator.headerView?.filteredColumns ?? []
         let searched = app.coordinator.headerView?.searchedColumns ?? []
@@ -515,7 +651,7 @@ let drawFunc: @convention(c) (UnsafeMutablePointer<GtkDrawingArea>?, OpaquePoint
         // the type is supporting detail.
         let nameFont = pango_font_description_from_string("Sans Bold 10")
         let typeFont = pango_font_description_from_string("Sans 8")
-        let labelY = (headerHeight - 16) / 2
+        let labelY = columnLabels.isEmpty ? (headerHeight - 16) / 2 : 1
         let glyphTop = (headerHeight - 11) / 2
         for display in visibleColumns {
             let source = columns.sourceIndex(displayIndex: display)
@@ -562,6 +698,11 @@ let drawFunc: @convention(c) (UnsafeMutablePointer<GtkDrawingArea>?, OpaquePoint
                     showText(cr, text, types[source], typeX, labelY + 2, typeRoom)
                 }
             }
+            if let label = columnLabels[source] {
+                pango_layout_set_font_description(text, typeFont)
+                setColor(cr, cSecondary.0, cSecondary.1, cSecondary.2)
+                showText(cr, text, label, labelX, labelY + 16, available)
+            }
             pango_layout_set_font_description(text, font)
         }
         pango_font_description_free(nameFont)
@@ -569,7 +710,10 @@ let drawFunc: @convention(c) (UnsafeMutablePointer<GtkDrawingArea>?, OpaquePoint
 
         // Minimap: scroll-position overview, bottom-right. The geometry is
         // MinimapOverlayView's, copied verbatim into the shim and under test.
-        if let store = app.store, store.totalRowCount > 0 {
+        app.minimapFrame = .zero
+        let visibleRows = app.visibleRowCount(height: h)
+        if let store = app.store, store.totalRowCount > 0,
+           store.totalRowCount > visibleRows || columns.totalContentWidth > w {
             let size = MinimapOverlayView.size
             let margin = MinimapOverlayView.containerMargin
             let frame = CGRect(x: CGFloat(w) - size.width - margin,
@@ -588,7 +732,7 @@ let drawFunc: @convention(c) (UnsafeMutablePointer<GtkDrawingArea>?, OpaquePoint
             let inset = MinimapOverlayView.areaInset
             let area = frame.insetBy(dx: inset, dy: inset)
             let rows = CGFloat(store.totalRowCount)
-            let visible = CGFloat(app.visibleRowCount(height: h))
+            let visible = CGFloat(visibleRows)
             let contentWidth = max(columns.totalContentWidth, 1)
             let indicator = MinimapOverlayView.indicatorFrame(
                 area: area,
@@ -635,25 +779,29 @@ let onPressed: @convention(c) (OpaquePointer?, Int32,
     MainActor.assumeIsolated {
         guard let app else { return }
         // Minimap click-to-jump takes precedence over anything beneath it.
-        if app.minimapFrame.contains(CGPoint(x: x, y: y)), let store = app.store {
+        if app.minimapFrame.contains(CGPoint(x: x, y: y)), let store = app.store, let layout = app.layout {
             let inset = MinimapOverlayView.areaInset
             let area = app.minimapFrame.insetBy(dx: inset, dy: inset)
+            let fx = min(max((CGFloat(x) - area.minX) / max(area.width, 1), 0), 1)
             let fy = min(max((CGFloat(y) - area.minY) / max(area.height, 1), 0), 1)
-            let target = Int(fy * CGFloat(store.totalRowCount))
+            let target = min(store.totalRowCount - 1, Int(fy * CGFloat(store.totalRowCount)))
             let h = Double(gtk_widget_get_height(gtkWidget(app.area)))
-            app.firstRow = 0
             app.scrollTo(row: target, height: h)
-            app.clampFirstRow(height: h)
-            gtk_adjustment_set_value(app.vadj, Double(app.firstRow))
+            gtk_adjustment_set_value(app.hadj, max(0, fx * layout.totalContentWidth - app.viewportWidth / 2))
             app.redraw()
             return
         }
-        if y >= headerHeight {
-            // Body: a double-click starts editing that cell.
-            guard nPress >= 2, let display = column(at: x), let store = app.store else { return }
-            let row = app.firstRow + Int((y - headerHeight) / rowPitch)
+        if let area = app.area { gtk_widget_grab_focus(area) }
+        if y >= app.headerHeight {
+            guard let store = app.store else { return }
+            let row = app.firstRow + Int((y - app.headerHeight) / rowPitch)
             guard row < store.totalRowCount else { return }
-            beginCellEdit(row: row, displayColumn: display, at: CGPoint(x: x, y: y))
+            let state = gtk_event_controller_get_current_event_state(gesture)
+            app.select(row: row, extending: state.rawValue & GDK_SHIFT_MASK.rawValue != 0,
+                       toggling: state.rawValue & GDK_CONTROL_MASK.rawValue != 0)
+            if nPress >= 2, let display = column(at: x) {
+                beginCellEdit(row: row, displayColumn: display, at: CGPoint(x: x, y: y))
+            }
             return
         }
         if let edge = columnEdge(at: x) {
@@ -692,9 +840,7 @@ let onReleased: @convention(c) (OpaquePointer?, Int32,
         app.attachHooks()
         app.firstRow = 0
         gtk_adjustment_set_value(app.vadj, 0)
-        if let area = app.area {
-            app.syncAdjustments()
-        }
+        app.syncAdjustments()
         app.redraw()
     }
 }
@@ -707,9 +853,7 @@ func applyLayout(_ columns: ColumnLayout) {
     app.coordinator.headerView?.columnLayout = columns
     app.coordinator.headerView?.onColumnsReordered?(Array(0..<columns.columnCount))
     app.coordinator.gridView?.columnLayout = columns
-    if let area = app.area {
-        app.syncAdjustments()
-    }
+    app.syncAdjustments()
     app.redraw()
 }
 
@@ -758,6 +902,9 @@ let onKey: @convention(c) (OpaquePointer?, guint, guint,
         let ctrl = (state.rawValue & GDK_CONTROL_MASK.rawValue) != 0
         if ctrl, keyval == UInt32(GDK_KEY_z) {
             app.coordinator.undoEdit()
+            app.attachHooks()
+            app.syncAdjustments()
+            app.updateStatus()
             app.updateTitle()
             app.redraw()
             return 1
@@ -784,42 +931,48 @@ let onKey: @convention(c) (OpaquePointer?, guint, guint,
             fflush(stdout)
             return 1
         }
-        if ctrl, keyval == UInt32(GDK_KEY_e) {
-            guard let window = app.window else { return 1 }
-            let dialog = gtk_file_dialog_new()
-            let base = app.fileURL?.deletingPathExtension().lastPathComponent ?? "export"
-            gtk_file_dialog_set_initial_name(dialog, "\(base).csv")
-            gtk_file_dialog_save(dialog, gtkCast(window, to: GtkWindow.self), nil,
-                                 onExportReady, nil)
+        let alt = (state.rawValue & GDK_ALT_MASK.rawValue) != 0
+        let lower = gdk_keyval_to_lower(keyval)
+        if ctrl, lower == UInt32(GDK_KEY_a), let grid = app.coordinator.gridView {
+            let rows = IndexSet(integersIn: 0..<store.totalRowCount)
+            grid.setSelection(rows, current: grid.selectedRowIndex ?? rows.first)
             return 1
         }
-        if ctrl, keyval == UInt32(GDK_KEY_o) {
-            guard let window = app.window else { return 1 }
-            let dialog = gtk_file_dialog_new()
-            gtk_file_dialog_open(dialog, gtkCast(window, to: GtkWindow.self), nil,
-                                 onAttachReady, nil)
-            return 1
-        }
-        if ctrl, shift, keyval == UInt32(GDK_KEY_s) || keyval == UInt32(GDK_KEY_S) {
-            presentSaveAs()
-            return 1
-        }
-        if ctrl, keyval == UInt32(GDK_KEY_s) {
-            guard app.coordinator.isEditing, let url = app.fileURL else { return 1 }
-            if let problem = app.writeEdits(toPath: url.path) {
-                FileHandle.standardError.write(Data("tvtv-gtk: \(problem)\n".utf8))
-            } else {
-                print("saved \(url.path)")
+        if ctrl, lower == UInt32(GDK_KEY_c), let grid = app.coordinator.gridView,
+           let layout = app.layout {
+            if let copy = RowClipboard.text(from: store, selection: grid.selectedRowIndexes,
+                                            layout: layout, includeHeader: alt || shift) {
+                gdk_clipboard_set_text(gtk_widget_get_clipboard(area), copy)
+                if grid.selectedRowIndexes.count > RowClipboard.maxRows {
+                    app.showNotice("Copied the first \(RowClipboard.maxRows.formatted()) selected rows.")
+                }
             }
             return 1
         }
+        let current = app.coordinator.gridView?.selectedRowIndex
         switch keyval {
-        case UInt32(GDK_KEY_Down):      app.scrollBy(rows: 1, height: h)
-        case UInt32(GDK_KEY_Up):        app.scrollBy(rows: -1, height: h)
-        case UInt32(GDK_KEY_Page_Down): app.scrollBy(rows: page, height: h)
-        case UInt32(GDK_KEY_Page_Up):   app.scrollBy(rows: -page, height: h)
-        case UInt32(GDK_KEY_Home):      app.scrollBy(rows: -store.totalRowCount, height: h)
-        case UInt32(GDK_KEY_End):       app.scrollBy(rows: store.totalRowCount, height: h)
+        case UInt32(GDK_KEY_Down) where ctrl, UInt32(GDK_KEY_End):
+            app.navigate(to: store.totalRowCount - 1, extending: shift)
+        case UInt32(GDK_KEY_Up) where ctrl, UInt32(GDK_KEY_Home):
+            app.navigate(to: 0, extending: shift)
+        case UInt32(GDK_KEY_Down):
+            app.navigate(to: current.map { $0 + 1 } ?? app.firstRow, extending: shift)
+        case UInt32(GDK_KEY_Up):
+            app.navigate(to: current.map { $0 - 1 } ?? app.firstRow, extending: shift)
+        case UInt32(GDK_KEY_Page_Down):
+            app.navigate(to: (current ?? app.firstRow) + page, extending: shift, byPage: true)
+        case UInt32(GDK_KEY_Page_Up):
+            app.navigate(to: (current ?? app.firstRow) - page, extending: shift, byPage: true)
+        case UInt32(GDK_KEY_Left), UInt32(GDK_KEY_Right):
+            guard let layout = app.layout else { return 0 }
+            let positions = (0..<layout.columnCount).map { Double(layout.xPosition(displayIndex: $0)) }
+            let offset = keyval == UInt32(GDK_KEY_Right)
+                ? positions.first(where: { $0 > app.scrollX + 0.5 }) ?? app.scrollX
+                : positions.last(where: { $0 < app.scrollX - 0.5 }) ?? 0
+            gtk_adjustment_set_value(app.hadj, offset)
+        case UInt32(GDK_KEY_Escape):
+            app.coordinator.gridView?.setSelection(IndexSet(), current: nil)
+            app.selectionAnchor = nil
         default: return 0
         }
         return 1
@@ -836,6 +989,77 @@ let onSearchChanged: @convention(c) (OpaquePointer?, gpointer?) -> Void = { entr
         }
         app.updateStatus()
         app.redraw()
+    }
+}
+
+let onSearchColumnChanged: @convention(c) (OpaquePointer?,
+                                          UnsafeMutablePointer<GParamSpec>?, gpointer?) -> Void = { picker, _, _ in
+    MainActor.assumeIsolated {
+        guard let app, !app.updatingSearchPicker else { return }
+        let index = Int(gtk_drop_down_get_selected(picker)) - 1
+        let source = app.searchColumns.indices.contains(index) ? app.searchColumns[index].sourceIndex : nil
+        app.coordinator.setSearchColumn(source)
+        app.updateStatus()
+        app.redraw()
+    }
+}
+
+let onJumpActivate: @convention(c) (OpaquePointer?, gpointer?) -> Void = { entry, _ in
+    MainActor.assumeIsolated {
+        guard let app, let entry, let popover = app.jumpPopover else { return }
+        let text = String(cString: gtk_editable_get_text(entry)).trimmingCharacters(in: .whitespaces)
+        guard let row = Int(text), (1...max(1, app.coordinator.totalRowCount)).contains(row),
+              app.coordinator.goToRow(row) else {
+            gtk_widget_error_bell(app.jumpButton)
+            return
+        }
+        app.selectionAnchor = row - 1
+        gtk_popover_popdown(gtkCast(popover, to: GtkPopover.self))
+        if let area = app.area { gtk_widget_grab_focus(area) }
+    }
+}
+
+@MainActor
+func presentRowJump() {
+    guard let app, let button = app.jumpButton, app.coordinator.totalRowCount > 0 else { return }
+    if let previous = app.jumpPopover { gtk_widget_unparent(previous) }
+    let total = app.coordinator.totalRowCount
+    let entry = gtkWidget(gtk_entry_new())
+    gtk_entry_set_placeholder_text(gtkCast(entry, to: GtkEntry.self), "1–\(total.formatted())")
+    gtk_entry_set_input_purpose(gtkCast(entry, to: GtkEntry.self), GTK_INPUT_PURPOSE_DIGITS)
+    connect(UnsafeMutableRawPointer(entry), "activate", unsafeBitCast(onJumpActivate, to: GCallback.self))
+    let popover = gtkWidget(gtk_popover_new())
+    gtk_popover_set_child(gtkCast(popover, to: GtkPopover.self), entry)
+    gtk_widget_set_parent(popover, button)
+    app.jumpPopover = popover
+    gtk_popover_popup(gtkCast(popover, to: GtkPopover.self))
+    gtk_widget_grab_focus(entry)
+}
+
+let onJumpClicked: @convention(c) (OpaquePointer?, gpointer?) -> Void = { _, _ in
+    MainActor.assumeIsolated { presentRowJump() }
+}
+
+let onWindowKey: @convention(c) (OpaquePointer?, guint, guint, GdkModifierType, gpointer?) -> gboolean = { _, key, _, state, _ in
+    MainActor.assumeIsolated {
+        guard let app, state.rawValue & GDK_CONTROL_MASK.rawValue != 0 else { return 0 }
+        let alt = state.rawValue & GDK_ALT_MASK.rawValue != 0
+        let shift = state.rawValue & GDK_SHIFT_MASK.rawValue != 0
+        switch gdk_keyval_to_lower(key) {
+        case UInt32(GDK_KEY_w):
+            if let window = app.window { gtk_window_close(gtkCast(window, to: GtkWindow.self)) }
+        case UInt32(GDK_KEY_o):
+            if shift { presentAttach() } else { presentOpen() }
+        case UInt32(GDK_KEY_s):
+            if shift { presentSaveAs() } else { saveInPlace() }
+        case UInt32(GDK_KEY_e): presentExport()
+        case UInt32(GDK_KEY_f):
+            if let field = app.searchEntry { gtk_widget_grab_focus(field) }
+        case UInt32(GDK_KEY_g):
+            if alt { presentRowJump() } else { advanceMatch(previous: shift) }
+        default: return 0
+        }
+        return 1
     }
 }
 
@@ -869,19 +1093,18 @@ let onFilterApply: @convention(c) (OpaquePointer?, gpointer?) -> Void = { _, _ i
     MainActor.assumeIsolated {
         guard let app, let name = app.filterColumnName else { return }
         // Unchecked means EXCLUDED, matching QuickFilterPopover's contract.
-        var excluded = Set<String>()
+        var excluded = Set<FilterValue>()
         for entry in app.filterChecks {
-            guard let button = entry.button else { continue }
-            if gtk_check_button_get_active(gtkCast(button, to: GtkCheckButton.self)) == 0 {
+            if gtk_check_button_get_active(gtkCast(entry.button, to: GtkCheckButton.self)) == 0 {
                 excluded.insert(entry.value)
             }
         }
+        let shown = Set(app.filterChecks.map(\.value))
+        excluded.formUnion((app.coordinator.excludedValues[name] ?? []).subtracting(shown))
         app.coordinator.setExcluded(excluded, forColumn: name)
         app.attachHooks()          // setExcluded rebuilds the store
         app.firstRow = 0
-        if let area = app.area {
-            app.syncAdjustments()
-        }
+        app.syncAdjustments()
         gtk_adjustment_set_value(app.vadj, 0)
         if let popover = app.filterPopover {
             gtk_popover_popdown(gtkCast(popover, to: GtkPopover.self))
@@ -898,6 +1121,22 @@ let onFilterCancel: @convention(c) (OpaquePointer?, gpointer?) -> Void = { _, _ 
     }
 }
 
+let onFilterSelectAll: @convention(c) (OpaquePointer?, gpointer?) -> Void = { _, _ in
+    MainActor.assumeIsolated {
+        for entry in app?.filterChecks ?? [] {
+            gtk_check_button_set_active(gtkCast(entry.button, to: GtkCheckButton.self), 1)
+        }
+    }
+}
+
+let onFilterSelectNone: @convention(c) (OpaquePointer?, gpointer?) -> Void = { _, _ in
+    MainActor.assumeIsolated {
+        for entry in app?.filterChecks ?? [] {
+            gtk_check_button_set_active(gtkCast(entry.button, to: GtkCheckButton.self), 0)
+        }
+    }
+}
+
 /// Builds and shows the quick-filter checklist for a header column. The values
 /// and the exclusion semantics come from the coordinator; this is presentation.
 @MainActor
@@ -908,7 +1147,6 @@ func presentFilterPopover(displayIndex: Int, anchorX: Double) {
     guard source < names.count else { return }
     let name = names[source]
 
-    let values = app.coordinator.fetchDistinctValues(forColumn: name, limit: 500)
     let excluded = app.coordinator.excludedValues[name] ?? []
 
     // Tear down any previous popover before building the next.
@@ -918,20 +1156,23 @@ func presentFilterPopover(displayIndex: Int, anchorX: Double) {
     }
     app.filterColumnName = name
     app.filterChecks = []
+    app.filterRequestID += 1
+    let request = app.filterRequestID
 
     let list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2)
-    for value in [DataGridCoordinator.nullSentinel] + values {
-        let check = gtk_check_button_new_with_label(value)
-        gtk_check_button_set_active(gtkCast(check, to: GtkCheckButton.self),
-                                    excluded.contains(value) ? 0 : 1)
-        gtk_box_append(gtkCast(list, to: GtkBox.self), gtkWidget(check))
-        app.filterChecks.append((value, check))
-    }
+    let loading = gtkWidget(gtk_label_new("Loading values…"))
+    gtk_box_append(gtkCast(list, to: GtkBox.self), loading)
 
     let scroller = gtk_scrolled_window_new()
     gtk_scrolled_window_set_child(OpaquePointer(gtkWidget(scroller)), gtkWidget(list))
     gtk_widget_set_size_request(gtkWidget(scroller), 240, 280)
 
+    let selectAll = gtkWidget(gtk_button_new_with_label("Select All"))
+    let selectNone = gtkWidget(gtk_button_new_with_label("Select None"))
+    connect(UnsafeMutableRawPointer(selectAll), "clicked",
+            unsafeBitCast(onFilterSelectAll, to: GCallback.self))
+    connect(UnsafeMutableRawPointer(selectNone), "clicked",
+            unsafeBitCast(onFilterSelectNone, to: GCallback.self))
     let cancel = gtk_button_new_with_label("Cancel")
     let apply = gtk_button_new_with_label("Done")
     connect(UnsafeMutableRawPointer(gtkWidget(cancel)), "clicked",
@@ -940,6 +1181,8 @@ func presentFilterPopover(displayIndex: Int, anchorX: Double) {
             unsafeBitCast(onFilterApply, to: GCallback.self))
     let buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6)
     gtk_widget_set_halign(gtkWidget(buttons), GTK_ALIGN_END)
+    gtk_box_append(gtkCast(buttons, to: GtkBox.self), selectAll)
+    gtk_box_append(gtkCast(buttons, to: GtkBox.self), selectNone)
     gtk_box_append(gtkCast(buttons, to: GtkBox.self), gtkWidget(cancel))
     gtk_box_append(gtkCast(buttons, to: GtkBox.self), gtkWidget(apply))
 
@@ -957,10 +1200,27 @@ func presentFilterPopover(displayIndex: Int, anchorX: Double) {
     let popover = gtk_popover_new()
     gtk_popover_set_child(gtkCast(popover, to: GtkPopover.self), gtkWidget(content))
     gtk_widget_set_parent(gtkWidget(popover), gtkWidget(area))
-    var anchor = GdkRectangle(x: Int32(anchorX), y: 0, width: 1, height: Int32(headerHeight))
+    var anchor = GdkRectangle(x: Int32(anchorX), y: 0, width: 1, height: Int32(app.headerHeight))
     gtk_popover_set_pointing_to(gtkCast(popover, to: GtkPopover.self), &anchor)
     app.filterPopover = popover
     gtk_popover_popup(gtkCast(popover, to: GtkPopover.self))
+    for button in [selectAll, selectNone, gtkWidget(apply)] { gtk_widget_set_sensitive(button, 0) }
+    app.coordinator.loadFilterValues(forColumn: name) { [weak app] values in
+        guard let app, app.filterRequestID == request else { return }
+        gtk_box_remove(gtkCast(list, to: GtkBox.self), loading)
+        for value in FilterValue.checklistValues(values) {
+            let label: String
+            switch value {
+            case .null: label = "(null) • missing value"
+            case .text(let string): label = string == "(null)" ? "\"(null)\"" : string
+            }
+            let check = gtkWidget(gtk_check_button_new_with_label(label))
+            gtk_check_button_set_active(gtkCast(check, to: GtkCheckButton.self), excluded.contains(value) ? 0 : 1)
+            gtk_box_append(gtkCast(list, to: GtkBox.self), check)
+            app.filterChecks.append((value, check))
+        }
+        for button in [selectAll, selectNone, gtkWidget(apply)] { gtk_widget_set_sensitive(button, 1) }
+    }
 }
 
 /// Secondary click on a header opens that column's quick filter -- the same
@@ -968,7 +1228,7 @@ func presentFilterPopover(displayIndex: Int, anchorX: Double) {
 let onSecondary: @convention(c) (OpaquePointer?, Int32, Double, Double,
                                  gpointer?) -> Void = { _, _, x, y, _ in
     MainActor.assumeIsolated {
-        guard y < headerHeight, let display = column(at: x) else { return }
+        guard let app, y < app.headerHeight, let display = column(at: x) else { return }
         presentFilterPopover(displayIndex: display, anchorX: x)
     }
 }
@@ -979,36 +1239,20 @@ let onSecondary: @convention(c) (OpaquePointer?, Int32, Double, Double,
 func openPath(_ url: URL) {
     guard let app else { return }
     do {
-        removeVortexTemporary()
-        // A previously-ATTACHed database keeps `src` bound; drop it so a
-        // second open of a .duckdb file does not fail.
-        try? app.connection.execute("DROP VIEW IF EXISTS data")
-        try? app.connection.execute("DETACH src")
-        try openFile(app.connection, url.path)
-        let schema = try app.connection.query("SELECT * FROM data LIMIT 0")
-        let columns: [ColumnInfo] = (0..<Int(schema.columnCount)).map { index in
-            ColumnInfo(name: schema.columnName(at: DBInt(index)),
-                       sourceIndex: index,
-                       type: ColumnInfo.sqlTypeName(for: schema[DBInt(index)].underlyingDatabaseType))
-        }
+        let opened = try DataSource.open(url: url, connection: app.connection,
+                                         replacingAlias: app.openedFile?.tableAlias)
+        app.replaceTemporary(with: opened.tempParquetURL)
+        app.openedFile = opened
         app.fileURL = url
-        app.sourceColumns = columns
-        app.sourceView = "data"
-        app.currentViewName = "data"
-        app.coordinator.switchTo(view: "data", columns: columns)
-        app.attachHooks()
-        app.firstRow = 0
-        app.scrollX = 0
-        gtk_adjustment_set_value(app.vadj, 0)
-        gtk_adjustment_set_value(app.hadj, 0)
-        app.syncAdjustments()
-        app.updateTitle()
-        app.updateToolbar()
-        app.updateStatus()
-        app.redraw()
+        app.sourceColumns = opened.columns
+        app.sourceView = opened.viewName
+        app.currentViewName = opened.viewName
+        app.coordinator.switchTo(view: opened.viewName, columns: opened.columns)
+        app.resetView()
+        app.showNotice(opened.warning)
+        if let area = app.area { gtk_widget_grab_focus(area) }
     } catch {
-        FileHandle.standardError.write(
-            Data("tvtv-gtk: \(error.localizedDescription)\n".utf8))
+        app.showNotice("Open failed: \(error.localizedDescription)")
     }
 }
 
@@ -1033,14 +1277,29 @@ let onOpenReady: @convention(c) (UnsafeMutablePointer<_GObject>?, OpaquePointer?
 
 @MainActor func presentOpen() {
     guard let app, let window = app.window else { return }
-    gtk_file_dialog_open(gtk_file_dialog_new(), gtkCast(window, to: GtkWindow.self), nil,
-                         onOpenReady, nil)
+    let dialog = fileDialog(extensions: DataSource.openableExtensions)
+    gtk_file_dialog_open(dialog, gtkCast(window, to: GtkWindow.self), nil, onOpenReady, nil)
+    g_object_unref(UnsafeMutableRawPointer(dialog))
 }
 
 @MainActor func presentAttach() {
     guard let app, let window = app.window else { return }
-    gtk_file_dialog_open(gtk_file_dialog_new(), gtkCast(window, to: GtkWindow.self), nil,
-                         onAttachReady, nil)
+    let dialog = fileDialog(extensions: DataSource.attachableExtensions)
+    gtk_file_dialog_open(dialog, gtkCast(window, to: GtkWindow.self), nil, onAttachReady, nil)
+    g_object_unref(UnsafeMutableRawPointer(dialog))
+}
+
+func fileDialog(extensions: [String]) -> OpaquePointer {
+    let dialog = gtk_file_dialog_new()!
+    let filter = gtk_file_filter_new()!
+    gtk_file_filter_set_name(filter, "Supported files")
+    for ext in extensions { gtk_file_filter_add_suffix(filter, ext) }
+    let filters = g_list_store_new(gtk_file_filter_get_type())!
+    g_list_store_append(filters, UnsafeMutableRawPointer(filter))
+    gtk_file_dialog_set_filters(dialog, filters)
+    g_object_unref(UnsafeMutableRawPointer(filters))
+    g_object_unref(UnsafeMutableRawPointer(filter))
+    return dialog
 }
 
 @MainActor func presentExport() {
@@ -1064,19 +1323,16 @@ let onOpenReady: @convention(c) (UnsafeMutablePointer<_GObject>?, OpaquePointer?
         app.coordinator.switchTo(view: app.sourceView, columns: app.sourceColumns)
         app.currentViewName = app.sourceView
     } else {
-        _ = app.coordinator.beginEditing()
+        guard app.coordinator.beginEditing() else { return }
     }
-    app.attachHooks()
-    app.firstRow = 0
-    app.syncAdjustments()
-    app.updateTitle()
-    app.updateToolbar()
-    app.redraw()
+    app.resetView()
+    if let area = app.area { gtk_widget_grab_focus(area) }
 }
 
 @MainActor func saveInPlace() {
     guard let app, app.coordinator.isEditing, let url = app.fileURL else { return }
-    if let problem = app.writeEdits(toPath: url.path) {
+    if let problem = app.save(to: url) {
+        app.showNotice(problem)
         FileHandle.standardError.write(Data("tvtv-gtk: \(problem)\n".utf8))
     } else {
         print("saved \(url.path)")
@@ -1095,6 +1351,8 @@ let onEditClicked:   @convention(c) (OpaquePointer?, gpointer?) -> Void = { _, _
     MainActor.assumeIsolated { toggleEditing() } }
 let onSaveClicked:   @convention(c) (OpaquePointer?, gpointer?) -> Void = { _, _ in
     MainActor.assumeIsolated { saveInPlace() } }
+let onSaveAsClicked: @convention(c) (OpaquePointer?, gpointer?) -> Void = { _, _ in
+    MainActor.assumeIsolated { presentSaveAs() } }
 
 /// Export completion: chosen path -> COPY the current view to CSV.
 let onExportReady: @convention(c) (UnsafeMutablePointer<_GObject>?, OpaquePointer?,
@@ -1111,6 +1369,7 @@ let onExportReady: @convention(c) (UnsafeMutablePointer<_GObject>?, OpaquePointe
         let path = String(cString: raw)
         g_free(raw)
         if let problem = exportCSV(to: path) {
+            app?.showNotice(problem)
             FileHandle.standardError.write(Data("tvtv-gtk: \(problem)\n".utf8))
         } else {
             print("exported \(path)")
@@ -1134,17 +1393,15 @@ let onAttachReady: @convention(c) (UnsafeMutablePointer<_GObject>?, OpaquePointe
         g_free(raw)
         do {
             let name = try attachFile(URL(fileURLWithPath: path))
-            gtk_label_set_text(OpaquePointer(app.statusLabel!), "attached as \(name)")
+            app.showNotice("Attached as \(name)")
         } catch {
+            app.showNotice("Attach failed: \(error.localizedDescription)")
             FileHandle.standardError.write(
                 Data("tvtv-gtk: \(error.localizedDescription)\n".utf8))
         }
     }
 }
 
-/// Save As completion: pull the chosen path off the GAsyncResult and write.
-/// Runs the SQL box's contents through the coordinator, which republishes the
-/// grid against `query_result`. An empty box returns to the file's own view.
 /// The identifier fragment under the caret: the run of identifier characters
 /// immediately before it. `sqlCompletions` wants exactly this, and returns
 /// nothing for an empty prefix.
@@ -1205,7 +1462,7 @@ let onSQLChanged: @convention(c) (OpaquePointer?, gpointer?) -> Void = { entry, 
             dismissCompletions()
             return
         }
-        let tables = ["data", DataGridCoordinator.queryResultView]
+        let tables = app.completionTables
         let suggestions = sqlCompletions(prefix: fragment.text,
                                          tables: tables,
                                          columns: app.sourceColumns.map(\.name))
@@ -1261,20 +1518,8 @@ let onSQLKey: @convention(c) (OpaquePointer?, guint, guint,
 @MainActor
 func attachFile(_ url: URL) throws -> String {
     guard let app else { throw OpenFailure(message: "not ready") }
-    let path = url.path.replacingOccurrences(of: "'", with: "''")
-    let source: String
-    switch url.pathExtension.lowercased() {
-    case "parquet": source = "read_parquet('\(path)')"
-    case "csv", "tsv": source = "read_csv('\(path)', auto_detect=true)"
-    default: throw OpenFailure(message: "cannot attach .\(url.pathExtension) (parquet, csv, tsv)")
-    }
-    var name = String(url.deletingPathExtension().lastPathComponent
-        .map { $0.isLetter || $0.isNumber || $0 == "_" ? $0 : "_" })
-    if name.isEmpty || !(name.first?.isLetter ?? false) { name = "t_" + name }
-    if name == "data" { name = "t_" + name }
-    let quoted = name.replacingOccurrences(of: "\"", with: "\"\"")
-    try app.connection.execute(
-        "CREATE OR REPLACE VIEW \"\(quoted)\" AS SELECT * FROM \(source)")
+    let name = try DataSource.attach(url: url, connection: app.connection)
+    app.attachedViews.append(name)
     return name
 }
 
@@ -1283,14 +1528,16 @@ func attachFile(_ url: URL) throws -> String {
 @MainActor
 func exportCSV(to path: String) -> String? {
     guard let app else { return "not ready" }
-    let view = app.coordinator.isEditing ? DataGridCoordinator.editView : app.currentViewName
-    let escaped = path.replacingOccurrences(of: "'", with: "''")
+    let url = URL(fileURLWithPath: path)
+    guard url.resolvingSymlinksInPath().standardizedFileURL != app.fileURL?.resolvingSymlinksInPath().standardizedFileURL else {
+        return "Choose a different file for CSV export."
+    }
     do {
-        try app.connection.execute(
-            "COPY (SELECT * FROM \"\(view)\") TO '\(escaped)' (FORMAT CSV, HEADER)")
+        try DataSource.write(view: app.displayedView, metadata: nil, connection: app.connection,
+                             to: url, editRowKey: app.coordinator.editRowKey, format: "csv")
         return nil
     } catch {
-        return "export failed: \(error)"
+        return "Export failed: \(error.localizedDescription)"
     }
 }
 
@@ -1301,37 +1548,22 @@ let onRunQuery: @convention(c) (OpaquePointer?, gpointer?) -> Void = { entry, _ 
         let sql = String(cString: gtk_editable_get_text(entry))
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if sql.isEmpty {
+            guard !app.sourceColumns.isEmpty else { return }
             app.coordinator.switchTo(view: app.sourceView, columns: app.sourceColumns)
             app.currentViewName = app.sourceView
-            app.attachHooks()
-            app.firstRow = 0
-            app.updateStatus()
-            app.updateTitle()
-            app.redraw()
+            app.resetView()
+            app.showNotice(app.openedFile?.warning)
             return
         }
         Task { @MainActor in
             do {
                 try await app.coordinator.runQuery(sql)
                 app.currentViewName = DataGridCoordinator.queryResultView
-                app.attachHooks()
-                app.firstRow = 0
-                gtk_adjustment_set_value(app.vadj, 0)
-                if let area = app.area {
-                    app.syncAdjustments()
-                }
-                gtk_label_set_text(OpaquePointer(app.statusLabel!),
-                                   "\(app.coordinator.totalRowCount) rows")
-                app.updateTitle()
-                app.redraw()
+                app.resetView()
+                app.showNotice(nil)
             } catch {
-                // duckdb-swift surfaces most failures as
-                // `connectionQueryError(reason: nil)` with no detail, so echo
-                // the query back -- that is the only useful context available.
-                let message = (error as? LocalizedError)?.errorDescription ?? "\(error)"
-                gtk_label_set_text(OpaquePointer(app.statusLabel!), "query failed")
-                FileHandle.standardError.write(
-                    Data("tvtv-gtk: query failed: \(message)\n  \(sql)\n".utf8))
+                app.showNotice("Query failed: \(error.localizedDescription)")
+                FileHandle.standardError.write(Data("tvtv-gtk: \(error.localizedDescription)\n  \(sql)\n".utf8))
             }
         }
     }
@@ -1352,22 +1584,24 @@ let onSaveAsReady: @convention(c) (UnsafeMutablePointer<_GObject>?, OpaquePointe
         guard let raw = g_file_get_path(file) else { return }
         let path = String(cString: raw)
         g_free(raw)
-        if let problem = app.writeEdits(toPath: path) {
+        if let problem = app.save(to: URL(fileURLWithPath: path)) {
+            app.showNotice(problem)
             FileHandle.standardError.write(Data("tvtv-gtk: \(problem)\n".utf8))
         } else {
             print("saved \(path)")
-            app.fileURL = URL(fileURLWithPath: path)
-            app.updateTitle()
         }
     }
 }
 
 @MainActor
 func presentSaveAs() {
-    guard let app, let window = app.window, app.coordinator.isEditing else { return }
+    guard let app, let window = app.window, app.store != nil else { return }
     let dialog = gtk_file_dialog_new()
     let base = app.fileURL?.deletingPathExtension().lastPathComponent ?? "export"
-    gtk_file_dialog_set_initial_name(dialog, "\(base)-edited.parquet")
+    let suffix = app.coordinator.isEditing ? "edited" : "copy"
+    let ext = app.openedFile?.datasetJSON != nil && !app.coordinator.isQueryResult
+        ? (app.fileURL?.pathExtension ?? "json") : "parquet"
+    gtk_file_dialog_set_initial_name(dialog, "\(base)-\(suffix).\(ext)")
     gtk_file_dialog_save(dialog, gtkCast(window, to: GtkWindow.self), nil, onSaveAsReady, nil)
 }
 
@@ -1375,7 +1609,13 @@ let onEditCommit: @convention(c) (OpaquePointer?, gpointer?) -> Void = { entry, 
     MainActor.assumeIsolated {
         guard let app, let entry, let cell = app.editingCell else { return }
         let text = String(cString: gtk_editable_get_text(entry))
-        app.coordinator.commitInlineEdit(row: cell.row, displayColumn: cell.displayColumn, text: text)
+        if cell.generation == app.coordinator.switchGeneration,
+           !app.coordinator.applyEdit(row: cell.row, sourceColumnIndex: cell.sourceColumn, newValue: .text(text)) {
+            app.showNotice("The value could not be saved in this column.")
+        }
+        app.attachHooks()
+        app.syncAdjustments()
+        app.updateStatus()
         app.editingCell = nil
         if let popover = app.editPopover {
             gtk_popover_popdown(gtkCast(popover, to: GtkPopover.self))
@@ -1385,18 +1625,16 @@ let onEditCommit: @convention(c) (OpaquePointer?, gpointer?) -> Void = { entry, 
     }
 }
 
-/// Double-click a cell to edit it. The first edit materialises the editable
-/// table via beginEditing(); everything after that is UPDATE ... WHERE rowid.
+/// Open the inline editor for a loaded cell in the editable table.
 @MainActor
 func beginCellEdit(row: Int, displayColumn: Int, at point: CGPoint) {
     guard let app, let area = app.area, let columns = app.layout else { return }
-    guard app.coordinator.isEditing || app.coordinator.beginEditing() else { return }
-    app.attachHooks()          // beginEditing switches view -> new GridTableView
+    guard app.coordinator.isEditing else { return }
 
     let source = columns.sourceIndex(displayIndex: displayColumn)
+    guard let cells = app.store?.row(at: row), source < cells.count else { app.ensure(row); return }
     let existing: String
-    if let cells = app.store?.row(at: row), source < cells.count,
-       case .text(let t) = cells[source] {
+    if case .text(let t) = cells[source] {
         existing = t
     } else {
         existing = ""
@@ -1417,9 +1655,9 @@ func beginCellEdit(row: Int, displayColumn: Int, at point: CGPoint) {
                               width: 1, height: Int32(rowHeight))
     gtk_popover_set_pointing_to(gtkCast(popover, to: GtkPopover.self), &anchor)
     app.editPopover = popover
-    app.editEntry = entry
-    app.editingCell = (row, displayColumn)
+    app.editingCell = (row, source, app.coordinator.switchGeneration)
     gtk_popover_popup(gtkCast(popover, to: GtkPopover.self))
+    gtk_widget_grab_focus(gtkWidget(entry))
 }
 
 /// The drawing area's actual size. Until this fires the adjustments are built
@@ -1440,7 +1678,7 @@ let onAreaResize: @convention(c) (UnsafeMutablePointer<GtkDrawingArea>?, Int32, 
 let onMotion: @convention(c) (OpaquePointer?, Double, Double, gpointer?) -> Void = { _, x, y, _ in
     MainActor.assumeIsolated {
         guard let app, let area = app.area else { return }
-        let overEdge = y < headerHeight && columnEdge(at: x) != nil
+        let overEdge = y < app.headerHeight && columnEdge(at: x) != nil
         guard overEdge != app.showingResizeCursor else { return }
         app.showingResizeCursor = overEdge
         gtk_widget_set_cursor_from_name(gtkWidget(area), overEdge ? "col-resize" : nil)
@@ -1449,8 +1687,11 @@ let onMotion: @convention(c) (OpaquePointer?, Double, Double, gpointer?) -> Void
 
 let onVValue: @convention(c) (UnsafeMutablePointer<GtkAdjustment>?, gpointer?) -> Void = { adj, _ in
     MainActor.assumeIsolated {
-        app?.firstRow = Int(gtk_adjustment_get_value(adj))
-        app?.redraw()
+        guard let app else { return }
+        app.firstRow = Int(gtk_adjustment_get_value(adj))
+        app.coordinator.gridView?.firstVisibleDisplayRow = app.firstRow
+        app.updateStatus()
+        app.redraw()
     }
 }
 
@@ -1512,13 +1753,16 @@ let snapshotPath: String? = {
 }()
 // --exclude <column>:<v1,v2,...> applies a quick filter at startup, which is
 // what the popover does on Done. Use "(null)" to exclude NULLs.
-let excludeArg: (column: String, values: Set<String>)? = {
+let excludeArg: (column: String, values: Set<FilterValue>)? = {
     guard let i = arguments.firstIndex(of: "--exclude"), i + 1 < arguments.count else { return nil }
     let spec = arguments[i + 1]
     guard let colon = spec.firstIndex(of: ":") else { return nil }
     let column = String(spec[spec.startIndex..<colon])
     let values = spec[spec.index(after: colon)...].split(separator: ",").map(String.init)
-    return (column, Set(values))
+    return (column, Set(values.map { value in
+        if value == "(null)" { return .null }
+        return .text(value == "\\(null)" ? "(null)" : value)
+    }))
 }()
 // --move <from>:<to> reorders a column at startup (a drag cannot be scripted).
 let moveArg: (from: Int, to: Int)? = {
@@ -1601,60 +1845,17 @@ let searchArg: String? = {
 let db = try Database(store: .inMemory)
 let conn = try db.connect()
 
-/// Temp parquet transcoded from a .vtx input. Removed via atexit so every exit
-/// path is covered -- the window's close handler, --snapshot and --headless all
-/// call exit() directly.
-var vortexTemporary: URL?
-
-func removeVortexTemporary() {
-    guard let temporary = vortexTemporary else { return }
-    try? FileManager.default.removeItem(at: temporary)
-    vortexTemporary = nil
-}
-
 struct OpenFailure: LocalizedError {
     let message: String
     var errorDescription: String? { message }
 }
 
-/// Same dispatch as FilePreview / tvtv-linux, so every format the CLI opens
-/// works here too.
-func openFile(_ conn: Connection, _ path: String) throws {
-    let escaped = path.replacingOccurrences(of: "'", with: "''")
-    switch URL(fileURLWithPath: path).pathExtension.lowercased() {
-    case "parquet":
-        try conn.execute("CREATE VIEW data AS SELECT * FROM read_parquet('\(escaped)')")
-    case "csv", "tsv":
-        try conn.execute("CREATE VIEW data AS SELECT * FROM read_csv('\(escaped)', auto_detect=true)")
-    case "vtx", "vortex":
-        // DuckDB cannot read Vortex; transcode to a temporary parquet and page
-        // that, which is what the macOS app does.
-        let parquet = try VortexReader.convertToParquet(URL(fileURLWithPath: path))
-        vortexTemporary = parquet
-        atexit { removeVortexTemporary() }
-        let escapedParquet = parquet.path.replacingOccurrences(of: "'", with: "''")
-        try conn.execute("CREATE VIEW data AS SELECT * FROM read_parquet('\(escapedParquet)')")
-    case "duckdb", "db":
-        try conn.execute("ATTACH '\(escaped)' AS src (READ_ONLY)")
-        let tables = try conn.query("SELECT table_name FROM information_schema.tables "
-                                    + "WHERE table_catalog = 'src' ORDER BY table_name LIMIT 1")
-        guard tables.rowCount > 0, let table = tables[0].cast(to: String.self)[0] else {
-            throw OpenFailure(message: "no tables in database")
-        }
-        let quoted = table.replacingOccurrences(of: "\"", with: "\"\"")
-        try conn.execute("CREATE VIEW data AS SELECT * FROM src.\"\(quoted)\"")
-    case let ext:
-        throw OpenFailure(message: "unsupported file type: .\(ext) "
-                          + "(parquet, csv, tsv, duckdb, db, vtx)")
-    }
-}
-
+var initialFile: DataSource.Opened?
 if let filePath {
     do {
-        try openFile(conn, filePath)
+        initialFile = try DataSource.open(url: URL(fileURLWithPath: filePath), connection: conn)
     } catch {
-        FileHandle.standardError.write(
-            Data("tvtv-gtk: \(error.localizedDescription)\n".utf8))
+        FileHandle.standardError.write(Data("tvtv-gtk: \(error.localizedDescription)\n".utf8))
         exit(1)
     }
 } else if arguments.contains("--demo") {
@@ -1672,10 +1873,10 @@ if let filePath {
 }
 
 let hasInitialView = filePath != nil || arguments.contains("--demo")
-let schema = hasInitialView
+let schema = hasInitialView && initialFile == nil
     ? try conn.query("SELECT * FROM data LIMIT 0")
     : nil
-let columnInfos: [ColumnInfo] = schema.map { result in
+let columnInfos: [ColumnInfo] = initialFile?.columns ?? schema.map { result in
     (0..<Int(result.columnCount)).map { index in
         ColumnInfo(name: result.columnName(at: DBInt(index)),
                    sourceIndex: index,
@@ -1690,10 +1891,6 @@ MainActor.assumeIsolated {
     }
     app = App(coordinator: coordinator, connection: conn)
     app.attachHooks()
-    if let sortArg {
-        coordinator.toggleSort(columnSourceIndex: sortArg.index)      // -> ASC
-        if sortArg.descending { coordinator.toggleSort(columnSourceIndex: sortArg.index) }
-    }
     if hasInitialView {
         print("rows: \(coordinator.totalRowCount)  "
               + "columns: \(columnInfos.map(\.name).joined(separator: ", "))")
@@ -1703,6 +1900,10 @@ MainActor.assumeIsolated {
 
     let window = gtk_window_new()
     app.window = window
+    let windowKeys = gtk_event_controller_key_new()
+    gtk_event_controller_set_propagation_phase(windowKeys, GTK_PHASE_CAPTURE)
+    connect(windowKeys, "key-pressed", unsafeBitCast(onWindowKey, to: GCallback.self))
+    gtk_widget_add_controller(gtkWidget(window), asController(windowKeys))
     gtk_window_set_title(gtkCast(window, to: GtkWindow.self),
                          "TVTV \u{2014} \(coordinator.totalRowCount) rows")
     gtk_window_set_default_size(gtkCast(window, to: GtkWindow.self),
@@ -1717,8 +1918,8 @@ MainActor.assumeIsolated {
     gtk_widget_set_vexpand(gtkWidget(area), 1)
     gtk_widget_set_focusable(gtkWidget(area), 1)
 
-    let vadj = gtk_adjustment_new(0, 0, Double(coordinator.totalRowCount), 1, 25, 25)
-    let hadj = gtk_adjustment_new(0, 0, Double(app.layout?.totalContentWidth ?? 100), 20, 200, 200)
+    let vadj = gtk_adjustment_new(0, 0, 0, 1, 1, 0)
+    let hadj = gtk_adjustment_new(0, 0, 0, 20, 20, 0)
     app.vadj = vadj
     app.hadj = hadj
     connect(UnsafeMutableRawPointer(vadj), "value-changed", unsafeBitCast(onVValue, to: GCallback.self))
@@ -1763,6 +1964,12 @@ MainActor.assumeIsolated {
     connect(entryKeys, "key-pressed", unsafeBitCast(onSearchKey, to: GCallback.self))
     gtk_widget_add_controller(gtkWidget(entry), asController(entryKeys))
 
+    let searchColumnPicker = gtkWidget(gtk_drop_down_new(nil, nil))
+    app.searchColumnPicker = searchColumnPicker
+    gtk_widget_set_tooltip_text(searchColumnPicker, "Search column")
+    connect(UnsafeMutableRawPointer(searchColumnPicker), "notify::selected",
+            unsafeBitCast(onSearchColumnChanged, to: GCallback.self))
+
     let status = gtk_label_new("")
     app.statusLabel = status
     gtk_widget_set_size_request(gtkWidget(status), 170, -1)
@@ -1798,11 +2005,12 @@ MainActor.assumeIsolated {
     let exportButton = toolbarButton("Export", "Export the current view to CSV (Ctrl+E)", onExportClicked)
     let editButton   = toolbarButton("Edit",   "Edit cells \u{2014} double-click a cell", onEditClicked)
     let saveButton   = toolbarButton("Save",   "Write edits back (Ctrl+S)",       onSaveClicked)
+    let saveAsButton = toolbarButton("Save As", "Save a copy (Ctrl+Shift+S)", onSaveAsClicked)
     app.editButton = editButton
     app.saveButton = saveButton
 
     let buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4)
-    for button in [openButton, attachButton, reloadButton, exportButton, editButton, saveButton] {
+    for button in [openButton, attachButton, reloadButton, exportButton, editButton, saveButton, saveAsButton] {
         gtk_box_append(gtkCast(buttons, to: GtkBox.self), gtkWidget(button))
     }
 
@@ -1813,6 +2021,7 @@ MainActor.assumeIsolated {
     gtk_widget_set_margin_end(gtkWidget(toolbar), 6)
     gtk_box_append(gtkCast(toolbar, to: GtkBox.self), gtkWidget(buttons))
     gtk_box_append(gtkCast(toolbar, to: GtkBox.self), gtkWidget(entry))
+    gtk_box_append(gtkCast(toolbar, to: GtkBox.self), searchColumnPicker)
     gtk_box_append(gtkCast(toolbar, to: GtkBox.self), gtkWidget(status))
 
     let grid = gtk_grid_new()
@@ -1835,14 +2044,40 @@ MainActor.assumeIsolated {
     gtk_box_append(gtkCast(outer, to: GtkBox.self), gtkWidget(toolbar))
     gtk_box_append(gtkCast(outer, to: GtkBox.self), gtkWidget(sqlRow))
     gtk_box_append(gtkCast(outer, to: GtkBox.self), gtkWidget(grid))
+    let footer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8)
+    gtk_widget_set_margin_start(gtkWidget(footer), 6)
+    gtk_widget_set_margin_end(gtkWidget(footer), 6)
+    gtk_widget_set_margin_top(gtkWidget(footer), 4)
+    gtk_widget_set_margin_bottom(gtkWidget(footer), 4)
+    let rowStatus = gtkWidget(gtk_label_new(nil))
+    app.rowStatusLabel = rowStatus
+    let jumpButton = gtkWidget(toolbarButton("Go to Row", "Go to row (Ctrl+Alt+G)", onJumpClicked))
+    app.jumpButton = jumpButton
+    let notice = gtkWidget(gtk_label_new(nil))
+    app.noticeLabel = notice
+    gtk_label_set_wrap(OpaquePointer(notice), 1)
+    gtk_label_set_xalign(OpaquePointer(notice), 0)
+    gtk_widget_set_hexpand(notice, 1)
+    for widget in [rowStatus, jumpButton, notice] { gtk_box_append(gtkCast(footer, to: GtkBox.self), widget) }
+    gtk_box_append(gtkCast(outer, to: GtkBox.self), gtkWidget(footer))
     gtk_window_set_child(gtkCast(window, to: GtkWindow.self), gtkWidget(outer))
     app.fileURL = filePath.map { URL(fileURLWithPath: $0) }
+    app.openedFile = initialFile
+    app.temporaryParquet = initialFile?.tempParquetURL
+    atexit { MainActor.assumeIsolated { app?.replaceTemporary(with: nil) } }
+    app.showNotice(initialFile?.warning)
     app.sourceView = "data"
     app.sourceColumns = columnInfos
+    app.syncSearchPicker()
+    let editingAtStartup = editArg != nil && coordinator.beginEditing()
+    if let sortArg {
+        coordinator.toggleSort(columnSourceIndex: sortArg.index)
+        if sortArg.descending { coordinator.toggleSort(columnSourceIndex: sortArg.index) }
+    }
+    app.attachHooks()
     if let editArg {
-        if app.coordinator.beginEditing() {
-            app.attachHooks()
-            // rowid lookup needs the page in memory
+        if editingAtStartup {
+            // The edit key is fetched with the page.
             app.ensure(editArg.row)
             var waited = 0
             while app.store?.row(at: editArg.row) == nil && waited < 400 {
@@ -1861,10 +2096,11 @@ MainActor.assumeIsolated {
     }
     if arguments.contains("--undo") {
         app.coordinator.undoEdit()
+        app.attachHooks()
         print("undo applied  dirty=\(app.coordinator.isDirty)")
     }
     if let saveToArg {
-        if let problem = app.writeEdits(toPath: saveToArg) {
+        if let problem = app.save(to: URL(fileURLWithPath: saveToArg)) {
             print("save: \(problem)")
         } else {
             print("saved to \(saveToArg)  dirty=\(app.coordinator.isDirty)")
@@ -1882,7 +2118,7 @@ MainActor.assumeIsolated {
         let fragment = identifierFragment(in: completeArg, caret: completeArg.count)
         let suggestions = fragment.map {
             sqlCompletions(prefix: $0.text,
-                           tables: ["data", DataGridCoordinator.queryResultView],
+                           tables: app.completionTables,
                            columns: app.sourceColumns.map(\.name))
         } ?? []
         print("fragment: \(fragment?.text ?? "<none>")")
@@ -1912,6 +2148,7 @@ MainActor.assumeIsolated {
     connect(UnsafeMutableRawPointer(gtkWidget(window)), "close-request",
             unsafeBitCast(onClose, to: GCallback.self))
     gtk_window_present(gtkCast(window, to: GtkWindow.self))
+    if hasInitialView { gtk_widget_grab_focus(gtkWidget(area)) }
     if !hasInitialView {
         // Nothing to show: ask for a file rather than opening a blank window.
         // Deferred one turn -- presenting a dialog before the window is mapped

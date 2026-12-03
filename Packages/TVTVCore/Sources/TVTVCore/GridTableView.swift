@@ -46,7 +46,7 @@ public final class GridTableView: NSView {
 
     // MARK: Dependencies
 
-    private let rowStore: RowStore
+    private let rowStore: any GridRowSource
 
     /// Column geometry. Re-assigning rebuilds the derived arrays and reloads.
     public var columnLayout: ColumnLayout {
@@ -73,6 +73,9 @@ public final class GridTableView: NSView {
     /// mutations are the caller's responsibility to redraw.
     public var searchTermLower: String = ""
 
+    /// Source index of the only column eligible for a scoped highlight.
+    var searchColumnIndex: Int?
+
     /// The coordinator's current search match — `row` is an ABSOLUTE row
     /// index (`RowStore.row(at:)` space), `col` a SOURCE column index (same
     /// space `RowContentView.values` is indexed in). `nil` when there is no
@@ -97,15 +100,13 @@ public final class GridTableView: NSView {
     // MARK: AppKit hierarchy
 
     private let scrollView = NSScrollView()
-    private let tableView = NSTableView()
+    private let tableView = GridNSTableView()
 
     /// The scroll-position overview, floating over the bottom-right corner
     /// of the grid (NOT inside `scrollView` — an overlay sibling, so it
     /// doesn't scroll with the content it's summarizing). See
     /// `MinimapOverlayView`'s doc for the CALayer-backed shape.
-    private let minimapView = MinimapOverlayView(
-        frame: NSRect(origin: .zero, size: MinimapOverlayView.size)
-    )
+    private let minimapView: MinimapOverlayView?
 
     /// Pending minimap-update debounce work (cancel-and-reschedule), driven
     /// off scroll ticks at `minimapDebounce` (0.03 s).
@@ -127,9 +128,12 @@ public final class GridTableView: NSView {
 
     // MARK: Init
 
-    public init(rowStore: RowStore, columnLayout: ColumnLayout) {
+    public init(rowStore: any GridRowSource, columnLayout: ColumnLayout, showsMinimap: Bool = true) {
         self.rowStore = rowStore
         self.columnLayout = columnLayout
+        self.minimapView = showsMinimap
+            ? MinimapOverlayView(frame: NSRect(origin: .zero, size: MinimapOverlayView.size))
+            : nil
         super.init(frame: .zero)
         configure()
         rebuildColumnGeometry()
@@ -173,6 +177,163 @@ public final class GridTableView: NSView {
     public func scrollToRow(_ row: Int) {
         guard row >= 0, row < rowStore.totalRowCount else { return }
         tableView.scrollRowToVisible(row)
+    }
+
+    // MARK: Row selection
+
+    /// Called (main thread) whenever the selected-row set changes, with the
+    /// number of selected rows.
+    public var onSelectionChanged: ((_ count: Int) -> Void)?
+
+    /// The selected display-row indexes.
+    public var selectedRowIndexes: IndexSet { tableView.selectedRowIndexes }
+    var selectedRowIndex: Int? {
+        let row = tableView.selectedRow
+        return row >= 0 ? row : nil
+    }
+
+    func focusTable() {
+        window?.makeFirstResponder(tableView)
+    }
+
+    /// Replace the selection with `rows` (out-of-range indexes are dropped)
+    /// and scroll the last one into view.
+    public func selectRows(_ rows: IndexSet) {
+        let valid = rows.intersection(IndexSet(integersIn: 0..<rowStore.totalRowCount))
+        tableView.selectRowIndexes(valid, byExtendingSelection: false)
+        if let last = valid.last { tableView.scrollRowToVisible(last) }
+    }
+
+    /// Take keyboard focus when this grid joins a window where nothing else
+    /// has it. Every sort/filter/reload/query builds a NEW grid and removes
+    /// the old one; if the old one had focus, AppKit hands it to the window
+    /// itself, so ↑/↓ silently stopped working until the user clicked a row
+    /// again. Never steals focus from a real responder (search field, SQL
+    /// editor), only claims it when the window holds it (or nothing does).
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard let window else { return }
+        if window.firstResponder == nil || window.firstResponder === window {
+            window.makeFirstResponder(tableView)
+        }
+    }
+
+    // MARK: Keyboard navigation
+
+    /// Selection moves the table doesn't do natively (it already handles
+    /// ↑/↓ and ⇧↑/⇧↓).
+    public enum Navigation { case home, end, pageUp, pageDown }
+
+    /// Anchor/cursor of a keyboard-extended selection; reset whenever the
+    /// selection changes some other way (mouse, ↑/↓, programmatic).
+    private var navigationAnchor: Int?
+    private var navigationCursor: Int?
+    private var isNavigating = false
+
+    /// Pure target-row math for `navigate`. `current` is -1 when nothing is
+    /// selected. `nil` when the table is empty.
+    public static func targetRow(for move: Navigation, current: Int, pageRows: Int, total: Int) -> Int? {
+        guard total > 0 else { return nil }
+        let page = max(1, pageRows)
+        let target: Int
+        switch move {
+        case .home: target = 0
+        case .end: target = total - 1
+        case .pageUp: target = max(0, current) - page
+        case .pageDown: target = max(0, current) + page
+        }
+        return min(total - 1, max(0, target))
+    }
+
+    /// Move the selection (or, with `extending`, grow it from its anchor) and
+    /// scroll the target row into view.
+    public func navigate(_ move: Navigation, extending: Bool) {
+        let current = navigationCursor ?? tableView.selectedRow
+        let pageRows = Int(scrollView.contentView.bounds.height / (Self.rowHeight + Self.intercellSpacingHeight))
+        guard let target = Self.targetRow(for: move, current: current,
+                                          pageRows: pageRows, total: rowStore.totalRowCount) else { return }
+        let anchor = extending ? (navigationAnchor ?? max(0, current)) : target
+        isNavigating = true
+        tableView.selectRowIndexes(IndexSet(integersIn: min(anchor, target)...max(anchor, target)),
+                                   byExtendingSelection: false)
+        isNavigating = false
+        navigationAnchor = anchor
+        navigationCursor = target
+        switch move {
+        case .pageUp, .pageDown:
+            scrollKeepingOnScreenPosition(from: current, to: target)
+        case .home, .end:
+            tableView.scrollRowToVisible(target)
+        }
+    }
+
+    /// Page Up/Down: scroll the view by the same number of rows the selection
+    /// moved, so the selected row keeps its place on screen (Finder/spreadsheet
+    /// behavior). Plain `scrollRowToVisible` scrolled only the minimum needed,
+    /// so the view moved 1 row on one press and a full page on the next, and
+    /// the selected row flipped between the bottom and top edges. Falls back
+    /// to `scrollRowToVisible` at the ends (where the view can't move a full
+    /// page) and when the old selection wasn't on screen to begin with.
+    private func scrollKeepingOnScreenPosition(from current: Int, to target: Int) {
+        let clip = scrollView.contentView
+        let visible = clip.bounds
+        guard current >= 0, visible.intersects(tableView.rect(ofRow: current)) else {
+            tableView.scrollRowToVisible(target)
+            return
+        }
+        let pitch = Self.rowHeight + Self.intercellSpacingHeight
+        let maxY = max(0, tableView.frame.height - visible.height)
+        let y = min(maxY, max(0, visible.minY + CGFloat(target - current) * pitch))
+        clip.scroll(to: NSPoint(x: visible.minX, y: y))
+        scrollView.reflectScrolledClipView(clip)
+        tableView.scrollRowToVisible(target) // no-op unless clamping left it off screen
+    }
+
+    /// ←/→: scroll horizontally by one column (there is no cell cursor).
+    fileprivate func scrollHorizontally(by direction: Int) {
+        let clip = scrollView.contentView
+        let x = clip.bounds.origin.x
+        let target: CGFloat
+        if direction > 0 {
+            target = columnXPositions.first(where: { $0 > x + 0.5 }) ?? x
+        } else {
+            target = columnXPositions.last(where: { $0 < x - 0.5 }) ?? 0
+        }
+        let maxX = max(0, (scrollView.documentView?.bounds.width ?? 0) - clip.bounds.width)
+        clip.setBoundsOrigin(NSPoint(x: min(maxX, max(0, target)), y: clip.bounds.origin.y))
+        scrollView.reflectScrolledClipView(clip)
+    }
+
+    // MARK: Copy
+
+    /// The selected rows as TSV (display column order; NULL → empty), with an
+    /// optional header line of column names. Capped at `RowClipboard.maxRows`
+    /// rows. `nil` when nothing is selected.
+    public func copyText(includeHeader: Bool) -> String? {
+        RowClipboard.text(from: rowStore, selection: tableView.selectedRowIndexes,
+                          layout: columnLayout, includeHeader: includeHeader)
+    }
+
+    /// Write `copyText` to `pasteboard`. Beeps when the selection was larger
+    /// than `RowClipboard.maxRows` (only that many rows were copied).
+    @discardableResult
+    public func copySelection(includeHeader: Bool, to pasteboard: NSPasteboard = .general) -> Bool {
+        guard let text = copyText(includeHeader: includeHeader) else { return false }
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        if tableView.selectedRowIndexes.count > RowClipboard.maxRows { NSSound.beep() }
+        return true
+    }
+
+    /// Edit ▸ Copy (⌘C) — reached via the responder chain when the table is
+    /// first responder.
+    @objc public func copy(_ sender: Any?) {
+        copySelection(includeHeader: false)
+    }
+
+    /// Edit ▸ Copy with Headers (⌥⌘C).
+    @objc public func copyWithHeaders(_ sender: Any?) {
+        copySelection(includeHeader: true)
     }
 
     // MARK: Inline cell editing
@@ -257,7 +418,12 @@ public final class GridTableView: NSView {
         tableView.columnAutoresizingStyle = .noColumnAutoresizing
         tableView.headerView = nil // header is GridTableHeaderView, hosted separately
         tableView.gridStyleMask = []
-        tableView.selectionHighlightStyle = .none
+        // Row selection: click, ⇧/⌘-click, ↑/↓ (⇧ extends), ⌘A. The tint is
+        // drawn by GrayRowView.drawSelection.
+        tableView.selectionHighlightStyle = .regular
+        tableView.allowsMultipleSelection = true
+        tableView.allowsEmptySelection = true
+        tableView.owner = self
 
         let column = NSTableColumn(identifier: Self.columnIdentifier)
         column.resizingMask = []
@@ -277,6 +443,21 @@ public final class GridTableView: NSView {
             scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
 
+        if let minimapView { configureMinimap(minimapView) }
+
+        // Observe scroll (clip-view bounds changes) to maintain the draw-window
+        // and report visible-range changes.
+        let clip = scrollView.contentView
+        clip.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(clipViewBoundsChanged(_:)),
+            name: NSView.boundsDidChangeNotification,
+            object: clip
+        )
+    }
+
+    private func configureMinimap(_ minimapView: MinimapOverlayView) {
         // Overlay, not a scrollView subview — floats above the grid, pinned
         // to the container's bottom-right corner (140x90, inset -24 on
         // trailing & bottom).
@@ -310,17 +491,6 @@ public final class GridTableView: NSView {
                 equalTo: bottomAnchor, constant: -MinimapOverlayView.containerMargin
             ),
         ])
-
-        // Observe scroll (clip-view bounds changes) to maintain the draw-window
-        // and report visible-range changes.
-        let clip = scrollView.contentView
-        clip.postsBoundsChangedNotifications = true
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(clipViewBoundsChanged(_:)),
-            name: NSView.boundsDidChangeNotification,
-            object: clip
-        )
     }
 
     private func subscribeToPageLoads() {
@@ -377,8 +547,28 @@ public final class GridTableView: NSView {
         scheduleMinimapUpdate()
     }
 
+    private var pendingTopRow: Int?
+
+    var firstVisibleDisplayRow: Int? {
+        bounds.height > 0 ? visibleRowIndices().first : nil
+    }
+
+    func restoreTopRowOnLayout(_ row: Int) {
+        pendingTopRow = row
+        needsLayout = true
+    }
+
     public override func layout() {
         super.layout()
+        if let row = pendingTopRow, bounds.height > 0 {
+            pendingTopRow = nil
+            scrollView.layoutSubtreeIfNeeded()
+            let clip = scrollView.contentView
+            var target = clip.bounds
+            target.origin.y = tableView.rect(ofRow: row).minY
+            clip.scroll(to: clip.constrainBoundsRect(target).origin)
+            scrollView.reflectScrolledClipView(clip)
+        }
         updateDrawWindow()
         reportVisibleRows(force: false)
         updateMinimapNow()
@@ -389,6 +579,7 @@ public final class GridTableView: NSView {
     /// Debounced (0.03 s, cancel-and-reschedule) push of the current viewport
     /// into the minimap.
     private func scheduleMinimapUpdate() {
+        guard minimapView != nil else { return }
         minimapDebounceItem?.cancel()
         let item = DispatchWorkItem { [weak self] in self?.updateMinimapNow() }
         minimapDebounceItem = item
@@ -401,6 +592,7 @@ public final class GridTableView: NSView {
     /// content size) or the content fits entirely on screen (nothing to
     /// scroll).
     private func updateMinimapNow() {
+        guard let minimapView else { return }
         guard let fraction = Self.minimapFraction(
             contentSize: tableView.bounds.size,
             visibleRect: scrollView.contentView.documentVisibleRect
@@ -510,6 +702,7 @@ public final class GridTableView: NSView {
         cell.columnWidths = columnWidths
         cell.values = rowStore.row(at: row)
         cell.searchTermLower = searchTermLower
+        cell.searchColumnIndex = searchColumnIndex
         if let match = currentMatch, match.row == row {
             cell.isCurrentMatchRow = true
             cell.currentMatchCol = match.col
@@ -542,6 +735,14 @@ extension GridTableView: NSTableViewDataSource {
 // MARK: - NSTableViewDelegate
 
 extension GridTableView: NSTableViewDelegate {
+
+    public func tableViewSelectionDidChange(_ notification: Notification) {
+        if !isNavigating {
+            navigationAnchor = nil
+            navigationCursor = nil
+        }
+        onSelectionChanged?(tableView.selectedRowIndexes.count)
+    }
 
     public func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let cell = (tableView.makeView(withIdentifier: Self.cellIdentifier, owner: self) as? RowContentView)
@@ -587,5 +788,61 @@ extension GridTableView: NSTextFieldDelegate {
     /// was already closed by Enter/Esc (those clear `editingField` first).
     public func controlTextDidEndEditing(_ obj: Notification) {
         endInlineEdit(commit: true)
+    }
+}
+
+// MARK: - Menu validation
+
+extension GridTableView: NSMenuItemValidation {
+    public func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        switch menuItem.action {
+        case #selector(copy(_:)), #selector(copyWithHeaders(_:)):
+            return !tableView.selectedRowIndexes.isEmpty
+        default:
+            return true
+        }
+    }
+}
+
+// MARK: - Table subclass (keyboard)
+
+/// The grid's `NSTableView`: adds the keyboard moves AppKit's table lacks —
+/// Home/End and ⌘↑/⌘↓ (first/last row), Page Up/Down (by a screenful),
+/// ⇧ with any of those to extend, ←/→ to scroll a column, Esc to deselect.
+/// ↑/↓, ⇧↑/⇧↓ and ⌘A are native.
+final class GridNSTableView: NSTableView {
+    weak var owner: GridTableView?
+
+    /// AppKit autoresizes the table by however much the clip view grows,
+    /// ON TOP of its rows' height. The grid is built at zero size, so the
+    /// first layout alone left one empty screen below the last row, and
+    /// every window resize changed it again. Re-tile afterwards so the
+    /// frame is recomputed from the rows and column.
+    override func resize(withOldSuperviewSize oldSize: NSSize) {
+        super.resize(withOldSuperviewSize: oldSize)
+        tile()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        guard let owner else { return super.keyDown(with: event) }
+        let flags = event.modifierFlags.intersection([.shift, .command, .option, .control])
+        let extending = flags.contains(.shift)
+        let command = flags.contains(.command)
+        switch event.specialKey {
+        case .home?: owner.navigate(.home, extending: extending)
+        case .end?: owner.navigate(.end, extending: extending)
+        case .pageUp?: owner.navigate(.pageUp, extending: extending)
+        case .pageDown?: owner.navigate(.pageDown, extending: extending)
+        case .upArrow? where command: owner.navigate(.home, extending: extending)
+        case .downArrow? where command: owner.navigate(.end, extending: extending)
+        case .leftArrow? where flags.isEmpty: owner.scrollHorizontally(by: -1)
+        case .rightArrow? where flags.isEmpty: owner.scrollHorizontally(by: 1)
+        default:
+            if event.keyCode == 53, flags.isEmpty { // Esc
+                deselectAll(nil)
+            } else {
+                super.keyDown(with: event)
+            }
+        }
     }
 }

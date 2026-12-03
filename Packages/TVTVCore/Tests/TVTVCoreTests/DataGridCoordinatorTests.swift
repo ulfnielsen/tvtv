@@ -54,6 +54,91 @@ final class DataGridCoordinatorTests: XCTestCase {
         }
     }
 
+    // MARK: - Editing
+
+    func testEditChangesExactlyOneRowWithUserRowIDColumn() throws {
+        try connection.execute("""
+            CREATE VIEW edit_fixture AS SELECT * FROM (VALUES
+                ('duplicate', 0, 'first'), ('duplicate', 0, 'second'), ('-1', 0, 'last')
+            ) t(ROWID, __tvtv_row_key, value)
+            """)
+        let coordinator = DataGridCoordinator(connection: connection)
+        let names = ["ROWID", "__tvtv_row_key", "value"]
+        coordinator.switchTo(view: "edit_fixture", columns: names.enumerated().map {
+            ColumnInfo(name: $0.element, sourceIndex: $0.offset)
+        })
+        XCTAssertTrue(coordinator.beginEditing())
+        coordinator.handleVisibleRows(first: 0, last: 2)
+        spin(until: { coordinator.rowForTesting(at: 1) != nil })
+        XCTAssertEqual(coordinator.rowForTesting(at: 1), [.text("duplicate"), .text("0"), .text("second")])
+        XCTAssertTrue(coordinator.applyEdit(row: 1, sourceColumnIndex: 2, newValue: .text("updated")))
+
+        func values() throws -> [String?] {
+            let result = try connection.query("SELECT value FROM data_edit ORDER BY value")
+            let column = result[0].cast(to: String.self)
+            return (0..<result.rowCount).map { column[$0] }
+        }
+        XCTAssertEqual(try values(), ["first", "last", "updated"])
+        coordinator.undoEdit()
+        XCTAssertEqual(try values(), ["first", "last", "second"])
+    }
+
+    func testUndoRefreshesPageContainingChangedRowAfterScrolling() throws {
+        try connection.execute("""
+            CREATE VIEW edit_fixture AS SELECT i AS id, 'original' AS label FROM range(20001) t(i)
+            """)
+        let coordinator = DataGridCoordinator(connection: connection)
+        coordinator.switchTo(view: "edit_fixture", columns: Array(columns.prefix(2)))
+        XCTAssertTrue(coordinator.beginEditing())
+        coordinator.handleVisibleRows(first: 0, last: 10)
+        spin(until: { coordinator.rowForTesting(at: 0) != nil })
+        XCTAssertTrue(coordinator.applyEdit(row: 0, sourceColumnIndex: 1, newValue: .text("changed")))
+        coordinator.handleVisibleRows(first: 0, last: 10)
+        spin(until: { coordinator.rowForTesting(at: 0) == [.text("0"), .text("changed")] })
+        XCTAssertEqual(coordinator.rowForTesting(at: 0), [.text("0"), .text("changed")])
+        coordinator.handleVisibleRows(first: 10_000, last: 10_010)
+        spin(until: { coordinator.visibleFirstRow == 10_000 && coordinator.rowForTesting(at: 10_000) != nil })
+        XCTAssertEqual(coordinator.visibleFirstRow, 10_000)
+
+        coordinator.undoEdit()
+        coordinator.handleVisibleRows(first: 0, last: 10)
+        spin(until: { coordinator.rowForTesting(at: 0) == [.text("0"), .text("original")] })
+        XCTAssertEqual(coordinator.rowForTesting(at: 0), [.text("0"), .text("original")])
+    }
+
+    func testEditRecountsFilteredRowsWhenValueBecomesExcluded() {
+        let coordinator = DataGridCoordinator(connection: connection)
+        coordinator.switchTo(view: "coord_fixture", columns: columns)
+        XCTAssertTrue(coordinator.beginEditing())
+        coordinator.setExcluded([.text("hidden")], forColumn: "label")
+        coordinator.handleVisibleRows(first: 0, last: 10)
+        spin(until: { coordinator.rowForTesting(at: 0) != nil })
+        XCTAssertEqual(coordinator.totalRowCount, 500)
+        XCTAssertTrue(coordinator.applyEdit(row: 0, sourceColumnIndex: 1, newValue: .text("hidden")))
+        XCTAssertEqual(coordinator.totalRowCount, 499)
+        coordinator.undoEdit()
+        XCTAssertEqual(coordinator.totalRowCount, 500)
+    }
+
+    func testEditRefreshesBothPagesWhenSortKeyCrossesBoundary() throws {
+        try connection.execute("CREATE VIEW edit_fixture AS SELECT i AS id FROM range(10002) t(i)")
+        let coordinator = DataGridCoordinator(connection: connection)
+        coordinator.switchTo(view: "edit_fixture", columns: [columns[0]])
+        XCTAssertTrue(coordinator.beginEditing())
+        coordinator.toggleSort(columnSourceIndex: 0)
+        coordinator.handleVisibleRows(first: 9_999, last: 10_001)
+        spin(until: { coordinator.rowForTesting(at: 9_999) != nil && coordinator.rowForTesting(at: 10_000) != nil })
+        XCTAssertEqual(coordinator.rowForTesting(at: 9_999), [.text("9999")])
+        XCTAssertEqual(coordinator.rowForTesting(at: 10_000), [.text("10000")])
+        XCTAssertTrue(coordinator.applyEdit(row: 9_999, sourceColumnIndex: 0, newValue: .text("20000")))
+
+        coordinator.handleVisibleRows(first: 9_999, last: 10_001)
+        spin(until: { coordinator.rowForTesting(at: 9_999) == [.text("10000")] &&
+            coordinator.rowForTesting(at: 10_000) == [.text("10001")] })
+        XCTAssertEqual(coordinator.rowForTesting(at: 9_999), [.text("10000")])
+        XCTAssertEqual(coordinator.rowForTesting(at: 10_000), [.text("10001")])
+    }
+
     // MARK: - Pure prefetch decision
 
     func test_shouldTrigger_whenViewportBottomWithin500pt() {

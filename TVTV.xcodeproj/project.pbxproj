@@ -8,8 +8,10 @@
 
 /* Begin PBXBuildFile section */
 		16E13147A0D46138ADF502F4 /* TVTVCore in Frameworks */ = {isa = PBXBuildFile; productRef = C930725444322435F903B4F3 /* TVTVCore */; };
+		17E7D11ED12A80E460F34C69 /* WindowCommandTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 792368218FACC45509697170 /* WindowCommandTests.swift */; };
 		22CD01DDE215C1E2A0344E7C /* TVTVQuickLook.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 60CD35E12DD6084975FDEB51 /* TVTVQuickLook.appex */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		2B467C3A136E1826B5E165DD /* SQLEditorAppTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FED6475F9540DF887F1370EE /* SQLEditorAppTests.swift */; };
+		382487A735A708EF70EE0DE3 /* DatasetJSONTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F37CE94B0337BC8F98557A2C /* DatasetJSONTests.swift */; };
 		408F90AEAAD7AA388CB39ACF /* CompletionPopup.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64B722B876103A23551F6DE3 /* CompletionPopup.swift */; };
 		668E7B7F9E1A00144844B5D6 /* TVTVCore in Frameworks */ = {isa = PBXBuildFile; productRef = EE17960882D88C624D4238D4 /* TVTVCore */; };
 		6F63D96F94B88F72F8B64397 /* DataSourceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D99120620E8A7CA9152D006 /* DataSourceTests.swift */; };
@@ -21,7 +23,6 @@
 		D7137B578F30276923195FB0 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 5F2B43F89AE1B72CC55EE279 /* Assets.xcassets */; };
 		DCA6E2C880A87D9291501F19 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 15E98928B8D3960389DEB305 /* ContentView.swift */; };
 		E4A8BEF8428C64BB593EB0D8 /* PreviewViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD15D38A5F18D0F97F8E3124 /* PreviewViewController.swift */; };
-		EE4372DCC992B52563ABEBEA /* DataSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8A4EA3212A7AFE213063D953 /* DataSource.swift */; };
 		F5ADFF88A2BEB7746E27E575 /* DuckDB in Frameworks */ = {isa = PBXBuildFile; productRef = 5CB83969E9C356A84BF6825C /* DuckDB */; };
 /* End PBXBuildFile section */
 
@@ -67,9 +68,10 @@
 		6C36B30F5DAE81115067D0AB /* SQLEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SQLEditor.swift; sourceTree = "<group>"; };
 		6D83DF9FB51E8A80A5A5CFED /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		76E6AE2FC910897864864B80 /* TVTVCore */ = {isa = PBXFileReference; lastKnownFileType = folder; name = TVTVCore; path = Packages/TVTVCore; sourceTree = SOURCE_ROOT; };
-		8A4EA3212A7AFE213063D953 /* DataSource.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DataSource.swift; sourceTree = "<group>"; };
+		792368218FACC45509697170 /* WindowCommandTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WindowCommandTests.swift; sourceTree = "<group>"; };
 		91156999B7BC35000B7B8690 /* TVTVAppTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = TVTVAppTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		ABD3BFC880081D4504768618 /* TVTVApp.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = TVTVApp.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		F37CE94B0337BC8F98557A2C /* DatasetJSONTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DatasetJSONTests.swift; sourceTree = "<group>"; };
 		FAF51247FE016614CD3564E7 /* TVTVQuickLook.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = TVTVQuickLook.entitlements; sourceTree = "<group>"; };
 		FD15D38A5F18D0F97F8E3124 /* PreviewViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewViewController.swift; sourceTree = "<group>"; };
 		FED6475F9540DF887F1370EE /* SQLEditorAppTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SQLEditorAppTests.swift; sourceTree = "<group>"; };
@@ -128,8 +130,10 @@
 		4FEEC5304173073825731B1F /* TVTVAppTests */ = {
 			isa = PBXGroup;
 			children = (
+				F37CE94B0337BC8F98557A2C /* DatasetJSONTests.swift */,
 				4D99120620E8A7CA9152D006 /* DataSourceTests.swift */,
 				FED6475F9540DF887F1370EE /* SQLEditorAppTests.swift */,
+				792368218FACC45509697170 /* WindowCommandTests.swift */,
 			);
 			path = TVTVAppTests;
 			sourceTree = "<group>";
@@ -140,7 +144,6 @@
 				5F2B43F89AE1B72CC55EE279 /* Assets.xcassets */,
 				64B722B876103A23551F6DE3 /* CompletionPopup.swift */,
 				15E98928B8D3960389DEB305 /* ContentView.swift */,
-				8A4EA3212A7AFE213063D953 /* DataSource.swift */,
 				3FC703E03DEE2923108D4E01 /* Info.plist */,
 				6C36B30F5DAE81115067D0AB /* SQLEditor.swift */,
 				625A6D2A8C43BABF9B54B854 /* TVTVApp.swift */,
@@ -331,7 +334,9 @@
 			buildActionMask = 2147483647;
 			files = (
 				6F63D96F94B88F72F8B64397 /* DataSourceTests.swift in Sources */,
+				382487A735A708EF70EE0DE3 /* DatasetJSONTests.swift in Sources */,
 				2B467C3A136E1826B5E165DD /* SQLEditorAppTests.swift in Sources */,
+				17E7D11ED12A80E460F34C69 /* WindowCommandTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -349,7 +354,6 @@
 			files = (
 				408F90AEAAD7AA388CB39ACF /* CompletionPopup.swift in Sources */,
 				DCA6E2C880A87D9291501F19 /* ContentView.swift in Sources */,
-				EE4372DCC992B52563ABEBEA /* DataSource.swift in Sources */,
 				D615A8CCF89B321BF23C8247 /* SQLEditor.swift in Sources */,
 				8A4A2023D9B713E83412AF22 /* TVTVApp.swift in Sources */,
 			);
@@ -445,7 +449,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 4;
+				CURRENT_PROJECT_VERSION = 13;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
@@ -465,7 +469,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 1.0.3;
+				MARKETING_VERSION = 1.1.1;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -555,7 +559,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 4;
+				CURRENT_PROJECT_VERSION = 13;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -569,7 +573,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 1.0.3;
+				MARKETING_VERSION = 1.1.1;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;

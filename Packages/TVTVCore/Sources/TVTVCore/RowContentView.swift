@@ -61,6 +61,7 @@ final class RowContentView: NSView {
     /// Pushed in by `GridTableView.bind` from `DataGridCoordinator`'s
     /// `searchTermLower`. Empty means no active search — no highlighting.
     var searchTermLower: String = ""
+    var searchColumnIndex: Int?
 
     /// True when this row is the row holding the coordinator's
     /// `currentMatch`. Pushed in by `GridTableView.bind`.
@@ -82,6 +83,7 @@ final class RowContentView: NSView {
     // normal UI font -- headers are NOT monospaced. Same point size as the
     // rest of the UI (`smallSystemFontSize`); only the font family changes.
     private static let cellFont = NSFont.monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+    private static let asciiAdvance = ("0" as NSString).size(withAttributes: [.font: cellFont]).width
     private static let paragraphStyle: NSParagraphStyle = {
         let p = NSMutableParagraphStyle()
         p.lineBreakMode = .byTruncatingTail
@@ -104,6 +106,10 @@ final class RowContentView: NSView {
         .foregroundColor: NSColor.labelColor,
         .paragraphStyle: paragraphStyle,
     ]
+
+    static func displayText(_ text: String, width: CGFloat) -> String {
+        CellDisplayText.prefix(text, width: width, asciiAdvance: asciiAdvance)
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let columnLayout,
@@ -139,7 +145,7 @@ final class RowContentView: NSView {
                 // Search highlight background — painted UNDER the text, so
                 // backgrounds are filled before the single text-draw call.
                 // Current match wins over "other match in row".
-                if !searchTermLower.isEmpty {
+                if !searchTermLower.isEmpty, searchColumnIndex == nil || searchColumnIndex == sourceIndex {
                     let cellRect = CGRect(x: x, y: 0, width: w, height: h)
                     if isCurrentMatchRow && sourceIndex == currentMatchCol {
                         Self.searchMatchBg.setFill()
@@ -156,7 +162,7 @@ final class RowContentView: NSView {
                 // `textAttributes` doc above.
                 let displayString: String
                 switch cell {
-                case .text(let string): displayString = string
+                case .text(let string): displayString = Self.displayText(string, width: textRect.width)
                 case .null: displayString = ""
                 }
                 (displayString as NSString).draw(

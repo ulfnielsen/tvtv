@@ -1,49 +1,42 @@
 import Cocoa
 import Quartz
 import TVTVCore
-import WebKit
 
-/// QuickLook preview for the file types TVTV opens (parquet, csv/tsv,
-/// duckdb, and — via the Rust reader — vortex). Renders the first rows as a
-/// styled, theme-aware HTML table in a `WKWebView`, reusing `TVTVCore`'s
-/// `FilePreview` (DuckDB) and `VortexReader` (FFI) so the formatting matches
-/// the main app's grid.
+/// A read-only Quick Look preview using the same file readers and grid as TVTV.
 final class PreviewViewController: NSViewController, QLPreviewingController {
-
-    /// Rows to materialize for the preview — enough to be useful, capped so a
-    /// huge file never stalls or blows the extension's memory budget.
     private static let rowCap = 200
-
-    private lazy var webView = WKWebView()
+    private var latestRequest: UUID?
 
     override var nibName: NSNib.Name? { nil }
 
     override func loadView() {
-        self.view = webView
+        view = NSView()
     }
 
     func preparePreviewOfFile(at url: URL, completionHandler handler: @escaping (Error?) -> Void) {
+        // Quick Look calls this on the main thread and displays its own loading indicator.
+        let request = UUID()
+        latestRequest = request
+        present(nil)
+
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
-            let html: String
-            do {
-                let preview = try Self.loadPreview(at: url, rowCap: Self.rowCap)
-                html = Self.renderHTML(fileName: url.lastPathComponent, preview: preview)
-            } catch {
-                html = Self.renderError(
-                    fileName: url.lastPathComponent,
-                    message: (error as? LocalizedError)?.errorDescription ?? "\(error)")
-            }
-            DispatchQueue.main.async {
-                self.webView.loadHTMLString(html, baseURL: nil)
+            let result = Result { try Self.loadPreview(at: url, rowCap: Self.rowCap) }
+            DispatchQueue.main.async { [weak self] in
+                // Always finish the request, but never replace a newer preview.
+                if let self, self.latestRequest == request {
+                    switch result {
+                    case .success(let preview):
+                        self.present(Self.previewView(preview))
+                    case .failure(let error):
+                        self.present(Self.errorView(message: error.localizedDescription))
+                    }
+                }
                 handler(nil)
             }
         }
     }
 
-    /// Route by extension: Vortex goes through the Rust FFI reader, everything
-    /// else through DuckDB.
-    private static func loadPreview(at url: URL, rowCap: Int) throws -> FilePreview {
+    private nonisolated static func loadPreview(at url: URL, rowCap: Int) throws -> FilePreview {
         switch url.pathExtension.lowercased() {
         case "vtx", "vortex":
             return try VortexReader.loadPreview(url: url, rowCap: rowCap)
@@ -52,90 +45,84 @@ final class PreviewViewController: NSViewController, QLPreviewingController {
         }
     }
 
-    // MARK: - Rendering
+    private func present(_ content: NSView?) {
+        view.subviews = []
+        guard let content else { return }
+        content.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(content)
+        NSLayoutConstraint.activate([
+            content.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            content.topAnchor.constraint(equalTo: view.topAnchor),
+            content.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ])
+    }
 
-    private static func renderHTML(fileName: String, preview: FilePreview) -> String {
-        let header = preview.columns.map { col in
-            "<th><div class='n'>\(escape(col.name))</div><div class='t'>\(escape(col.type))</div></th>"
-        }.joined()
-
-        let body = preview.rows.map { row in
-            let cells = row.map { value -> String in
-                if let value { return "<td>\(escape(value))</td>" }
-                return "<td class='null'></td>"
-            }.joined()
-            return "<tr>\(cells)</tr>"
-        }.joined()
-
-        let footer: String
-        if preview.truncated {
-            footer = "Showing \(preview.rows.count) of \(preview.totalRowCount) rows · \(preview.columns.count) columns"
-        } else {
-            footer = "\(preview.totalRowCount) rows · \(preview.columns.count) columns"
+    private static func previewView(_ preview: FilePreview) -> NSView {
+        let source = PreviewRows(preview)
+        let layout = ColumnLayout(columnNames: source.columns)
+        let grid = GridTableView(rowStore: source, columnLayout: layout, showsMinimap: false)
+        let labels = preview.columns.enumerated().reduce(into: [Int: String]()) { labels, item in
+            labels[item.offset] = item.element.label
         }
+        let header = GridTableHeaderView(columnLayout: layout, columnNames: source.columns,
+                                         columnTypes: preview.columns.map(\.type), columnLabels: labels,
+                                         allowsColumnInteraction: false)
+        let container = GridContainerView()
+        container.install(header: header, grid: grid)
+        container.translatesAutoresizingMaskIntoConstraints = false
 
-        return page(title: fileName, content: """
-        <table>
-          <thead><tr>\(header)</tr></thead>
-          <tbody>\(body)</tbody>
-        </table>
-        <div class="footer">\(escape(footer))</div>
-        """)
+        let count = preview.truncated ? "Showing \(preview.rows.count) of \(preview.totalRowCount)" : "\(preview.totalRowCount)"
+        let footer = NSTextField(labelWithString: "\(count) rows · \(preview.columns.count) columns")
+        footer.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        footer.textColor = .secondaryLabelColor
+        footer.lineBreakMode = .byTruncatingTail
+        footer.translatesAutoresizingMaskIntoConstraints = false
+
+        let content = NSView()
+        content.addSubview(container)
+        content.addSubview(footer)
+        NSLayoutConstraint.activate([
+            container.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            container.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            container.topAnchor.constraint(equalTo: content.topAnchor),
+            container.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -6),
+            footer.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
+            footer.trailingAnchor.constraint(lessThanOrEqualTo: content.trailingAnchor, constant: -12),
+            footer.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -7),
+        ])
+        return content
     }
 
-    private static func renderError(fileName: String, message: String) -> String {
-        page(title: fileName, content: "<div class='error'>\(escape(message))</div>")
+    private static func errorView(message: String) -> NSScrollView {
+        let scroll = NSTextView.scrollableTextView()
+        guard let text = scroll.documentView as? NSTextView else { return scroll }
+        text.string = "Could not preview this file.\n\n\(message)"
+        text.font = .systemFont(ofSize: NSFont.systemFontSize)
+        text.textColor = .labelColor
+        text.textContainerInset = NSSize(width: 14, height: 14)
+        text.isEditable = false
+        return scroll
+    }
+}
+
+/// Quick Look has already loaded a prefix. Its grid must not advertise rows
+/// that are only counted in the footer and cannot actually be fetched.
+private final class PreviewRows: GridRowSource {
+    let columns: [String]
+    private let cells: [[Cell]]
+    var totalRowCount: Int { cells.count }
+
+    init(_ preview: FilePreview) {
+        columns = preview.columns.map(\.name)
+        cells = preview.rows.map { $0.map { $0.map(Cell.text) ?? .null } }
     }
 
-    private static func page(title: String, content: String) -> String {
-        """
-        <!doctype html><html><head><meta charset="utf-8">
-        <style>
-          :root { color-scheme: light dark; }
-          body {
-            font: 13px -apple-system, system-ui, sans-serif;
-            margin: 0; padding: 0;
-            color: canvastext; background: canvas;
-          }
-          .title {
-            font-weight: 600; padding: 10px 14px;
-            border-bottom: 1px solid color-mix(in srgb, canvastext 14%, transparent);
-            position: sticky; top: 0; background: canvas;
-          }
-          .wrap { overflow: auto; }
-          table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
-          th, td {
-            text-align: left; padding: 4px 10px; white-space: nowrap;
-            border-bottom: 1px solid color-mix(in srgb, canvastext 8%, transparent);
-          }
-          th {
-            position: sticky; top: 0;
-            background: color-mix(in srgb, canvastext 6%, canvas);
-            vertical-align: bottom;
-          }
-          th .n { font-weight: 600; }
-          th .t { font-weight: 400; font-size: 11px; opacity: 0.55; }
-          td {
-            font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px;
-          }
-          tbody tr:nth-child(even) { background: color-mix(in srgb, canvastext 3.5%, transparent); }
-          .footer {
-            padding: 8px 14px; font-size: 11px; opacity: 0.6;
-            border-top: 1px solid color-mix(in srgb, canvastext 10%, transparent);
-          }
-          .error { padding: 20px; color: #d0393e; }
-        </style></head>
-        <body>
-          <div class="title">\(escape(title))</div>
-          <div class="wrap">\(content)</div>
-        </body></html>
-        """
+    func row(at index: Int) -> [Cell]? {
+        cells.indices.contains(index) ? cells[index] : nil
     }
 
-    private static func escape(_ s: String) -> String {
-        s.replacingOccurrences(of: "&", with: "&amp;")
-            .replacingOccurrences(of: "<", with: "&lt;")
-            .replacingOccurrences(of: ">", with: "&gt;")
-            .replacingOccurrences(of: "\"", with: "&quot;")
+    func rows(at indexes: IndexSet) -> [[Cell]] {
+        indexes.compactMap { row(at: $0) }
     }
 }

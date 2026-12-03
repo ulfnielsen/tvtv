@@ -18,7 +18,7 @@ usage:
   tvtv-linux --gen <file> [--rows N]
   tvtv-linux --vortex-preview <file.vtx> [--rows N]
 
-supported: .parquet  .csv  .tsv  .duckdb  .db  .vtx
+supported: .parquet  .csv  .tsv  .duckdb  .db  .vtx  .vortex  .json  .ndjson
 """
 
 // MARK: - argument parsing
@@ -47,43 +47,6 @@ let rowLimit = Int(takeValue("--rows") ?? "") ?? (wantsBench || genPath != nil ?
 // MARK: - helpers
 
 /// Mirrors FilePreview's dispatch so RowStore can page the same file.
-/// Temp parquet transcoded from a .vtx input, if any.
-var vortexTemporary: URL?
-
-/// Vortex is not readable by DuckDB, so `.vtx` is transcoded to a temporary
-/// parquet first; every other format is opened directly.
-func resolve(_ url: URL) throws -> URL {
-    switch url.pathExtension.lowercased() {
-    case "vtx", "vortex":
-        let parquet = try VortexReader.convertToParquet(url)
-        vortexTemporary = parquet
-        return parquet
-    default:
-        return url
-    }
-}
-
-func attach(_ conn: Connection, _ url: URL) throws {
-    let path = url.path.replacingOccurrences(of: "'", with: "''")
-    switch url.pathExtension.lowercased() {
-    case "parquet":
-        try conn.execute("CREATE VIEW data AS SELECT * FROM read_parquet('\(path)')")
-    case "csv", "tsv":
-        try conn.execute("CREATE VIEW data AS SELECT * FROM read_csv('\(path)', auto_detect=true)")
-    case "duckdb", "db":
-        try conn.execute("ATTACH '\(path)' AS src (READ_ONLY)")
-        let t = try conn.query("SELECT table_name FROM information_schema.tables "
-                               + "WHERE table_catalog = 'src' ORDER BY table_name LIMIT 1")
-        guard t.rowCount > 0, let name = t[0].cast(to: String.self)[0] else {
-            throw Failure("no tables in database")
-        }
-        let quoted = name.replacingOccurrences(of: "\"", with: "\"\"")
-        try conn.execute("CREATE VIEW data AS SELECT * FROM src.\"\(quoted)\"")
-    default:
-        throw Failure("unsupported extension: .\(url.pathExtension)")
-    }
-}
-
 struct Failure: LocalizedError {
     let message: String
     init(_ m: String) { message = m }
@@ -150,19 +113,22 @@ func generate(to path: String, rows: Int) throws {
 }
 
 func inspect(_ original: URL) throws {
-    let url = try resolve(original)
-    defer { if let t = vortexTemporary { try? FileManager.default.removeItem(at: t) } }
-    let preview = try FilePreview.load(url: url, rowCap: 1)
-    let sizeAttr = try? FileManager.default.attributesOfItem(atPath: original.path)[.size] as? Int
-    let mb = Double(sizeAttr.flatMap { $0 } ?? 0) / 1_048_576.0
-    print("\(original.lastPathComponent)  —  \(preview.totalRowCount) rows, "
-          + "\(preview.columns.count) columns, " + String(format: "%.1f MB", mb))
-    print()
-    printTable(headers: ["column", "type"], rows: preview.columns.map { [$0.name, $0.type] })
-
     let db = try Database(store: .inMemory)
     let conn = try db.connect()
-    try attach(conn, url)
+    let opened = try DataSource.open(url: original, connection: conn)
+    defer {
+        if let temporary = opened.tempParquetURL { try? FileManager.default.removeItem(at: temporary) }
+    }
+    let store = RowStore(connection: conn, view: opened.viewName, pageSize: 10_000)
+    let size = (try? original.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+    let mb = Double(size) / 1_048_576.0
+    print("\(original.lastPathComponent)  —  \(store.totalRowCount) rows, "
+          + "\(opened.columns.count) columns, " + String(format: "%.1f MB", mb))
+    if let warning = opened.warning { print(warning) }
+    print()
+    let hasLabels = opened.columns.contains { $0.label != nil }
+    printTable(headers: hasLabels ? ["column", "type", "label"] : ["column", "type"],
+               rows: opened.columns.map { hasLabels ? [$0.name, $0.type, $0.label ?? ""] : [$0.name, $0.type] })
 
     if let sql = sqlArg {
         print("\n\(sql)\n")
@@ -182,7 +148,7 @@ func inspect(_ original: URL) throws {
         let schema = try conn.query("SELECT * FROM _q LIMIT 0")
         let cols = (0..<Int(schema.columnCount)).map { schema.columnName(at: DBInt($0)) }
         guard !cols.isEmpty else { print("  (no columns)"); return }
-        let projection = cols.map { "\"\($0)\"::VARCHAR" }.joined(separator: ", ")
+        let projection = cols.map { "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"::VARCHAR" }.joined(separator: ", ")
         let result = try conn.query("SELECT \(projection) FROM _q LIMIT \(rowLimit)")
         var rows: [[String]] = []
         for r in 0..<Int(result.rowCount) {
@@ -200,7 +166,6 @@ func inspect(_ original: URL) throws {
     }
 
     // Page through the real RowStore, the same engine the grid uses.
-    let store = RowStore(connection: conn, view: "data", pageSize: 10_000)
     guard store.totalRowCount > 0 else { print("\n(empty)"); return }
     let clock = ContinuousClock()
     let elapsed = clock.measure { loadPage(store, around: 0) }
@@ -211,7 +176,7 @@ func inspect(_ original: URL) throws {
         rows.append(cells.map(render))
     }
     print()
-    printTable(headers: preview.columns.map { $0.name }, rows: rows)
+    printTable(headers: opened.columns.map(\.name), rows: rows)
     let secs = Double(elapsed.components.seconds)
     let attos = Double(elapsed.components.attoseconds)
     let ms = secs * 1000.0 + attos / 1e15
@@ -227,7 +192,7 @@ func bench(rows: Int) throws {
     defer { try? FileManager.default.removeItem(at: tmp) }
     let db = try Database(store: .inMemory)
     let conn = try db.connect()
-    try attach(conn, tmp)
+    _ = try DataSource.open(url: tmp, connection: conn)
     print("\nRowStore paging over \(rows) rows:")
     func probe(_ label: String, spec: QuerySpec, at index: Int) {
         let store = RowStore(connection: conn, view: "data", pageSize: 10_000, spec: spec)

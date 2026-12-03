@@ -30,7 +30,8 @@ DST = os.path.join(ROOT, "linux", "Tests", "TVTVCoreTests")
 
 # Depend on the AppKit view layer, which linux/Package.swift excludes.
 SKIP = {"RowContentViewRenderTests.swift", "GridTableHeaderViewTests.swift",
-        "GridTableViewIntegrationTests.swift"}
+        "GridTableViewIntegrationTests.swift", "KeyboardNavigationTests.swift",
+        "RowSelectionTests.swift", "ScrollExtentTests.swift"}
 
 HELPERS = ("makeCoordinator", "expectedCells", "load", "spin")
 WRAPPABLE = re.compile(r'^    (override )?func (test\w*|setUpWithError|tearDownWithError)\(\)( throws)? \{$')

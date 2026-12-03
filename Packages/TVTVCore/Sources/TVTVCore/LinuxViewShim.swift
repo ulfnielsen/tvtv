@@ -23,6 +23,7 @@ public final class GridTableView {
     public var columnLayout: ColumnLayout
     public var onVisibleRowsChanged: ((_ first: Int, _ last: Int) -> Void)?
     public var searchTermLower: String = ""
+    public var searchColumnIndex: Int?
     public var currentMatch: (row: Int, col: Int)?
     public var editingEnabled: Bool = false
     public var onCommitEdit: ((_ row: Int, _ displayColumn: Int, _ newText: String) -> Void)?
@@ -39,10 +40,34 @@ public final class GridTableView {
     /// Set by the front end; the coordinator calls `reloadVisible()` after a
     /// page lands or matches are recomputed, which is a repaint request.
     public var onReloadVisible: (() -> Void)?
+    public var onScrollToColumn: ((Int) -> Void)?
+    public var onScrollToRow: ((Int) -> Void)?
+    public var onFocus: (() -> Void)?
+    public var onSelectionChanged: ((Int) -> Void)?
+    public var firstVisibleDisplayRow: Int = 0
+    public private(set) var selectedRowIndexes = IndexSet()
+    public private(set) var selectedRowIndex: Int?
 
     public func reloadVisible() { onReloadVisible?() }
-    public func scrollToColumn(_ displayIndex: Int) {}
-    public func scrollToRow(_ row: Int) {}
+    public func scrollToColumn(_ displayIndex: Int) { onScrollToColumn?(displayIndex) }
+    public func scrollToRow(_ row: Int) { onScrollToRow?(row) }
+    public func restoreTopRowOnLayout(_ row: Int) {
+        firstVisibleDisplayRow = row
+    }
+    func focusTable() { onFocus?() }
+
+    public func selectRows(_ rows: IndexSet) {
+        let valid = rows.intersection(IndexSet(integersIn: 0..<rowStore.totalRowCount))
+        setSelection(valid, current: valid.last)
+        if let current = selectedRowIndex { scrollToRow(current) }
+    }
+
+    public func setSelection(_ rows: IndexSet, current: Int?) {
+        selectedRowIndexes = rows
+        selectedRowIndex = current
+        onSelectionChanged?(rows.count)
+        reloadVisible()
+    }
 
     // --- verbatim from GridTableView.swift ---
     public static func minimapFraction(
@@ -97,6 +122,7 @@ public final class GridTableHeaderView {
     public var columnLayout: ColumnLayout
     public var columnNames: [String]
     public var columnTypes: [String]
+    public var columnLabels: [Int: String]
     public var onColumnsReordered: (([Int]) -> Void)?
     public var onColumnResized: ((Int, CGFloat) -> Void)?
     public var onColumnTapped: ((_ displayIndex: Int) -> Void)?
@@ -105,10 +131,12 @@ public final class GridTableHeaderView {
     public var filteredColumns: Set<Int> = []
     public var searchedColumns: Set<Int> = []
 
-    public init(columnLayout: ColumnLayout, columnNames: [String] = [], columnTypes: [String] = []) {
+    public init(columnLayout: ColumnLayout, columnNames: [String] = [], columnTypes: [String] = [],
+                columnLabels: [Int: String] = [:]) {
         self.columnLayout = columnLayout
         self.columnNames = columnNames
         self.columnTypes = columnTypes
+        self.columnLabels = columnLabels
     }
 }
 

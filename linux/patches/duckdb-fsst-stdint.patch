@@ -1,0 +1,6 @@
+--- a/Sources/Cduckdb/duckdb/third_party/fsst/libfsst.hpp
++++ b/Sources/Cduckdb/duckdb/third_party/fsst/libfsst.hpp
+@@ -19,2 +19,3 @@
+ #include <cassert>
++#include <stdint.h>
+ #include <cstring>

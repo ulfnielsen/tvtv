@@ -1,29 +1,23 @@
 # TVTV on Linux
 
-A feasibility spike, landed green: **the whole non-UI half of TVTV runs on
-Linux**. `Packages/TVTVCore`'s logic — `RowStore` paging, sort, filter, search,
-completion, column layout, `FilePreview`, and the 1,300-line
-`DataGridCoordinator` — builds and passes its full test suite against DuckDB on
-x86_64 Linux, unmodified apart from the `#if` guards noted below.
-
-What is **not** here is the UI. The AppKit view layer has no Linux equivalent
-and is the actual porting work; see *Remaining work*.
+TVTV for Linux includes the GTK4 desktop app (`tvtv-gtk`) and a command-line
+viewer (`tvtv-linux`). Both use the same DuckDB paging, file reader, and
+Parquet column-label support as TVTV v1.1.1 on macOS. Both open Parquet, CSV,
+TSV, DuckDB, Vortex, and CDISC Dataset-JSON (`.json` and `.ndjson`).
 
 ## Quick start
 
 ```sh
 linux/scripts/bootstrap.sh          # fetch + patch duckdb-swift, generate tests
 cd linux
-swift test                          # 143 tests
-swift build -c release              # builds tvtv-linux
+swift test                          # shared core tests
+swift build -c release              # builds tvtv-gtk and tvtv-linux
 ```
 
-`tvtv-linux` is a command-line front end over the ported core. It is **not**
-the Linux GUI — it exists so the engine can be pointed at real files while the
-GTK4 view layer is still being built.
+Use `tvtv-linux` to inspect a file or run a SQL query from the terminal.
 
 ```sh
-tvtv-linux <file> [--rows N] [--sql "SELECT ..."]   # parquet / csv / tsv / duckdb
+tvtv-linux <file> [--rows N] [--sql "SELECT ..."]
 tvtv-linux --gen out.parquet --rows 200000          # write a fixture
 tvtv-linux --bench --rows 5000000                   # synthetic paging benchmark
 ```
@@ -99,21 +93,21 @@ Two changes were made to the shared sources, both inert on macOS:
   `MinimapOverlayView.indicatorFrame`, `fractions`) are copied **verbatim** from
   the AppKit originals, so the tests exercise the real math.
 
-## The two non-obvious blockers
+## Build and test compatibility
 
-**1. duckdb-swift needs two patches, not one.** It compiles DuckDB from C++
-source with no Apple xcframework and no platform gate, but
+**1. duckdb-swift builds DuckDB from C++ source.** Its Swift wrapper needs
+two adaptations on Linux.
 `Column+TabularData.swift` imports the Apple-only `TabularData` (deleted — TVTV
 never uses `DataFrame`), *and* `Decimal+IntHuge.swift` / `CTypeUtilities.swift`
 read `Decimal`'s `_mantissa` / `_length` / `_exponent`, which are public on
 Apple's Foundation but `internal` in swift-foundation. Those conversions are
 reimplemented via `description`/arithmetic. See
-`patches/duckdb-swift-linux.patch`.
+`patches/duckdb-swift-linux.patch`. Recent C++ toolchains also need the
+bundled Thrift and FSST headers to include `<stdint.h>` directly.
 
 **2. Linux XCTest cannot discover `@MainActor` test methods.** It casts to
 `(Self) -> () throws -> ()`; an isolated method is a different type, and the run
-aborts with SIGABRT. Since `DataGridCoordinator` is `@MainActor`, five test
-classes are too. `scripts/adapt-tests.py` moves isolation from the class to each
+aborts with SIGABRT. `scripts/adapt-tests.py` moves isolation from each test class to its
 method body via `MainActor.assumeIsolated`. The macOS tests stay the single
 source of truth; `linux/Tests/` is generated and gitignored.
 
@@ -149,7 +143,7 @@ the row count.
 ```sh
 tvtv-gtk                          # no file: opens a file chooser
 tvtv-gtk --demo                   # 100M synthetic rows (paging fixture)
-tvtv-gtk <file.parquet|.csv>      # a real file
+tvtv-gtk <file>                   # open a file
 tvtv-gtk <file> --sort 3:desc     # apply a sort at startup
 tvtv-gtk <file> --search note_42  # seed the search box
 tvtv-gtk <file> --exclude 'note:note_1,(null)'   # apply a quick filter
@@ -173,25 +167,26 @@ rebuilds the store through the same tested path the macOS app uses, and column
 hit-testing/resize goes through `ColumnLayout`. This file is event plumbing plus
 a Cairo/Pango draw routine.
 
-Working today: vertical + horizontal scrolling (wheel, scrollbars, and
-Up/Down/PageUp/PageDown/Home/End), click-a-header to cycle
-none → ascending → descending with a ▲/▼ indicator, drag a header edge to
-resize a column, incremental search with a match counter — Return and
-Shift+Return step through matches, scrolling each into view — and the
-quick-filter popover on secondary-click of a header (a checklist of distinct
-values plus `(null)`; unchecked means excluded, and filtered columns get a ▾
-marker), drag-to-reorder columns, a click-to-jump minimap, and **cell editing**
-— double-click a cell to edit, Ctrl+Z to undo, Ctrl+S to write back,
-Ctrl+Shift+S for Save As — and a **SQL box** that runs a query over the file as
-`data` (Return to run, empty to return to the file's own view) with
-**autocomplete** — Tab accepts the first suggestion, Escape dismisses, and the
-suggestions come from the ported `sqlCompletions`, so columns rank ahead of
-tables ahead of keywords.
+Click a row to select it, Shift-click to extend the selection, and Ctrl-click
+to toggle a row. Arrow keys move the selection, and Page Up / Page Down move a
+full page while keeping the selected row at the same vertical position when
+space allows. The footer shows the current row, the visible row count under
+the active filter, and the selection count. Ctrl+Alt+G jumps to a 1-based row.
+Ctrl+C copies selected rows as TSV and Ctrl+Alt+C includes column headers.
 
-A toolbar carries the same actions as the macOS one — **Open, Attach, Reload,
-Export, Edit**, plus **Save** while editing. Attach registers another
-parquet/csv/tsv as a queryable view named after the file
-(`DataSource.attach`'s sanitising rules) so it can be joined from the SQL box.
+Click a header to sort, drag an edge to resize, or drag the header to reorder
+columns. The quick filter offers Select All and Select None and distinguishes
+SQL NULL from a literal `(null)` value. Use the column picker to scope search
+to one column. Return and Shift+Return step through matches in loaded rows.
+
+The SQL box supports autocomplete and accepts the first suggestion with Tab.
+The file is available as `data` and by its filename alias, and Attach adds
+Parquet, CSV, TSV, or Dataset-JSON views for joins. Failed opens and queries
+keep the previous view available.
+
+Use Ctrl+S to save edits or Ctrl+Shift+S to save a copy of the open file,
+edited table, or query result. Dataset-JSON documents can be saved as JSON or
+NDJSON with their original column metadata. Ctrl+W closes the window.
 
 A scrollbar with nothing to scroll is **hidden**, not left inert — so with no
 horizontal bar the vertical one runs the full height.
@@ -229,18 +224,18 @@ past `GridTableHeaderView.dragThreshold` first — so a sloppy click still sorts
 The minimap's geometry is `MinimapOverlayView.indicatorFrame`, copied verbatim
 into the shim and covered by the ported tests.
 
-Opens parquet, csv, tsv, duckdb, db and vtx.
+Dataset-JSON labels and embedded Parquet column labels appear on a second
+line below the column names.
 
 Like the macOS grid, search scans **loaded rows only** — never a SQL scan — so
 the count is "N matches in what has been paged in".
 
 ### Editing
 
-The first edit calls `beginEditing()`, which does
-`CREATE OR REPLACE TABLE data_edit AS SELECT * FROM <view>` — it **materialises
-the whole view**, so on a very large file the first edit is expensive. After
-that each change is an `UPDATE … WHERE rowid`, so sort and filter do not matter.
-Ctrl+S is `COPY (SELECT * FROM data_edit) TO '<path>'`, matching `AppModel.save`.
+Edit mode materializes the source into a DuckDB table with an internal row
+key. Edits and undo follow that key through sorting and filtering. Save and
+export omit the internal key. Ctrl+S writes back to the current file, and
+Save As writes a separate copy.
 
 A value that will not cast to the column's type is rejected and leaves the cell
 unchanged — `applyEdit` returns false and the dirty flag stays put.
@@ -301,19 +296,6 @@ display at all, `gtk_init` fails, so CI needs Xvfb or a compositor.
 
 ## Remaining work
 
-- **QuickLook has no Linux analog.** A GNOME thumbnailer is the nearest thing
-  and is a genuinely separate piece of work.
-- **Launching with no file** shows an empty window and opens a chooser. The
-  100M synthetic table is now behind `--demo`; it used to be what a bare launch
-  gave you, which meant the app opened the slowest table it can produce.
-- **The file dialogs are unexercised.** Save As, Ctrl+E export and Ctrl+O attach
-  all open a `GtkFileDialog`, which cannot be scripted headlessly. The writes
-  and the attach beneath them are covered by `--save-to` / `--export-csv` /
-  `--attach`; the dialogs themselves are not.
-- **Ctrl+S overwrites the opened file with no confirmation**, matching ⌘S on
-  macOS. Ctrl+Shift+S (Save As) is the non-destructive path. The Save As dialog
-  itself has NOT been exercised interactively — only the write beneath it, via
-  `--save-to`.
 - **Query errors are vague.** duckdb-swift reports most failures as
   `connectionQueryError(reason: nil)` with no detail, so the message echoes the
   offending SQL because that is the only useful context available.
@@ -352,5 +334,5 @@ display at all, `gtk_init` fails, so CI needs Xvfb or a compositor.
   cd rust/tvtv-vortex
   cargo run --release --offline --example parquet_to_vtx -- in.parquet out.vtx
   ```
-- **QuickLook** has no Linux analog; closest is a GNOME thumbnailer.
+- **Quick Look.** Finder preview integration is specific to macOS.
 - **Packaging.** The xcodegen / codesign / notarize pipeline is macOS-only.

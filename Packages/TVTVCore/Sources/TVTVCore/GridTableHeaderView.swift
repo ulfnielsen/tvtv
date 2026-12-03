@@ -36,7 +36,7 @@ import AppKit
 /// - Reorder (`moveColumn(from:to:)`) uses DISPLAY indices throughout --
 ///   both the dragged column and the insertion index are display positions,
 ///   matching `ColumnLayout.moveColumn`'s own contract.
-public final class GridTableHeaderView: NSView {
+public final class GridTableHeaderView: NSView, NSViewToolTipOwner {
 
     // MARK: Layout constants
 
@@ -103,10 +103,13 @@ public final class GridTableHeaderView: NSView {
     /// Column geometry. Mutated in place by resize (`setWidth`) and reorder
     /// (`moveColumn`) as the user drags.
     public var columnLayout: ColumnLayout {
-        didSet { needsDisplay = true }
+        didSet {
+            needsDisplay = true
+            updateLabelToolTips(force: true)
+        }
     }
 
-    /// Column display labels, indexed by SOURCE column index (same
+    /// Physical column names, indexed by SOURCE column index (same
     /// convention as `ColumnLayout`'s `widths`/`setWidth`) -- purely for the
     /// minimal label drawing; not used by any hit-test math.
     public var columnNames: [String]
@@ -180,11 +183,53 @@ public final class GridTableHeaderView: NSView {
         didSet { needsDisplay = true }
     }
 
-    public init(columnLayout: ColumnLayout, columnNames: [String] = [], columnTypes: [String] = []) {
+    private let columnLabels: [Int: String]
+    private var labelToolTips: [NSView.ToolTipTag: String] = [:]
+    private var toolTipBounds: NSRect?
+
+    var preferredHeight: CGFloat {
+        columnLabels.isEmpty ? GridContainerView.headerHeight : 38
+    }
+
+    /// Preview headers share the drawing but have no app-only controls.
+    public let allowsColumnInteraction: Bool
+
+    public init(columnLayout: ColumnLayout, columnNames: [String] = [], columnTypes: [String] = [],
+                columnLabels: [Int: String] = [:], allowsColumnInteraction: Bool = true) {
+        self.allowsColumnInteraction = allowsColumnInteraction
         self.columnLayout = columnLayout
         self.columnNames = columnNames
         self.columnTypes = columnTypes
+        self.columnLabels = columnLabels.filter { !$0.value.isEmpty }
         super.init(frame: .zero)
+    }
+
+    func columnLabel(atDisplayIndex index: Int) -> String? {
+        guard (0..<columnLayout.columnCount).contains(index) else { return nil }
+        return columnLabels[columnLayout.sourceIndex(displayIndex: index)]
+    }
+
+    func updateLabelToolTips(force: Bool = false) {
+        guard !columnLabels.isEmpty, force || toolTipBounds != bounds else { return }
+        toolTipBounds = bounds
+        removeAllToolTips()
+        labelToolTips.removeAll(keepingCapacity: true)
+        var x: CGFloat = 0
+        for (index, width) in columnLayout.displayWidths.enumerated() {
+            defer { x += width }
+            if x >= bounds.maxX { break }
+            guard x + width > bounds.minX, let label = columnLabel(atDisplayIndex: index) else { continue }
+            let rect = NSRect(x: x, y: 0, width: width, height: bounds.height).intersection(bounds)
+            if !rect.isEmpty {
+                let tag = addToolTip(rect, owner: self, userData: nil)
+                labelToolTips[tag] = label
+            }
+        }
+    }
+
+    public func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag,
+                     point: NSPoint, userData: UnsafeMutableRawPointer?) -> String {
+        labelToolTips[tag] ?? ""
     }
 
     @available(*, unavailable)
@@ -357,6 +402,7 @@ public final class GridTableHeaderView: NSView {
 
     public override func resetCursorRects() {
         super.resetCursorRects()
+        guard allowsColumnInteraction else { return }
         let widths = columnLayout.displayWidths
         var x: CGFloat = 0
         for w in widths {
@@ -384,6 +430,7 @@ public final class GridTableHeaderView: NSView {
     // MARK: Mouse handling
 
     public override func mouseDown(with event: NSEvent) {
+        guard allowsColumnInteraction else { return }
         let x = convert(event.locationInWindow, from: nil).x
         switch Self.hitTest(x: x, columnLayout: columnLayout) {
         case .resize(let displayEdge)?:
@@ -492,6 +539,7 @@ public final class GridTableHeaderView: NSView {
     /// DISPLAY index and on-screen frame. Does not touch `state` -- a
     /// right-click never starts a drag/resize/sort gesture.
     public override func rightMouseDown(with event: NSEvent) {
+        guard allowsColumnInteraction else { return }
         let x = convert(event.locationInWindow, from: nil).x
         let displayColumn: Int
         switch Self.hitTest(x: x, columnLayout: columnLayout) {
@@ -568,10 +616,12 @@ public final class GridTableHeaderView: NSView {
             // `labelTextX` is the SAME helper the non-overlap invariant test
             // checks `filterGlyphZoneX(...).right` against, so this can't
             // silently drift back out of sync with the glyph zone.
-            let textStartX = Self.labelTextX(columnLeft: x)
+            let textStartX = allowsColumnInteraction ? Self.labelTextX(columnLeft: x) : x + 4
+            let gutter = allowsColumnInteraction ? Self.leadingGutterWidth : 4
             let textRect = CGRect(
-                x: textStartX, y: 0,
-                width: max(0, w - Self.leadingGutterWidth - 4), height: bounds.height
+                x: textStartX, y: columnLabels.isEmpty ? 0 : 2,
+                width: max(0, w - gutter - 4),
+                height: columnLabels.isEmpty ? bounds.height : 19
             )
             text.draw(
                 with: textRect,
@@ -579,26 +629,16 @@ public final class GridTableHeaderView: NSView {
                 context: nil
             )
 
-            // Sort glyph: front-most slot of the leading gutter. Neutral "≡"
-            // for every column except the currently-sorted one (per
-            // `sortIndicator`, SOURCE index space -- same convention as
-            // `filteredColumns` below), which draws a solid ▲/▼ instead.
-            let (sortZoneLeft, sortZoneRight) = Self.sortGlyphZoneX(columnLeft: x)
-            let sortGlyphSize = sortZoneRight - sortZoneLeft
-            let sortGlyphRect = NSRect(
-                x: sortZoneLeft, y: (bounds.height - sortGlyphSize) / 2,
-                width: sortGlyphSize, height: sortGlyphSize
-            )
-            let ascending = (sortIndicator?.sourceIndex == sourceIndex) ? sortIndicator?.ascending : nil
-            Self.drawSortGlyph(in: sortGlyphRect, ascending: ascending)
+            if let label = columnLabel(atDisplayIndex: i) {
+                let subtitleRect = NSRect(x: textStartX, y: 20, width: textRect.width, height: 16)
+                NSAttributedString(string: label, attributes: Self.typeLabelAttributes).draw(
+                    with: subtitleRect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], context: nil
+                )
+            }
 
-            // `filteredColumns` is in SOURCE index space (matching
-            // `sortIndicator.sourceIndex`'s convention) -- see that
-            // property's doc for why.
-            let (zoneLeft, zoneRight) = Self.filterGlyphZoneX(columnLeft: x)
-            let glyphSize = zoneRight - zoneLeft
-            let glyphRect = NSRect(x: zoneLeft, y: (bounds.height - glyphSize) / 2, width: glyphSize, height: glyphSize)
-            Self.drawFilterGlyph(in: glyphRect, active: filteredColumns.contains(sourceIndex))
+            if allowsColumnInteraction {
+                drawColumnControls(columnLeft: x, sourceIndex: sourceIndex)
+            }
 
             NSColor.separatorColor.setStroke()
             let line = NSBezierPath()
@@ -620,6 +660,20 @@ public final class GridTableHeaderView: NSView {
             NSColor.controlAccentColor.setFill()
             NSRect(x: insertX - 1, y: 0, width: 2, height: bounds.height).fill()
         }
+    }
+
+    private func drawColumnControls(columnLeft x: CGFloat, sourceIndex: Int) {
+        let (sortLeft, sortRight) = Self.sortGlyphZoneX(columnLeft: x)
+        let sortSize = sortRight - sortLeft
+        let sortRect = NSRect(x: sortLeft, y: (bounds.height - sortSize) / 2, width: sortSize, height: sortSize)
+        let ascending = sortIndicator?.sourceIndex == sourceIndex ? sortIndicator?.ascending : nil
+        Self.drawSortGlyph(in: sortRect, ascending: ascending)
+
+        let (filterLeft, filterRight) = Self.filterGlyphZoneX(columnLeft: x)
+        let filterSize = filterRight - filterLeft
+        let filterRect = NSRect(x: filterLeft, y: (bounds.height - filterSize) / 2,
+                                width: filterSize, height: filterSize)
+        Self.drawFilterGlyph(in: filterRect, active: filteredColumns.contains(sourceIndex))
     }
 
     /// Draws a hand-drawn funnel/filter pictograph in `rect` -- a wide

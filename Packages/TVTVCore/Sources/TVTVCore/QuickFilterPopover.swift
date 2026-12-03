@@ -30,8 +30,8 @@ final class DistinctValuesLoader {
 /// `NSPopover` shown from the header's secondary-click affordance (see
 /// `GridTableHeaderView.onColumnFilterRequested`).
 ///
-/// Deliberately minimal (YAGNI): no search-within-popover, no "select all"/
-/// "select none" shortcuts — a plain checklist plus Cancel/Done.
+/// A checklist with Select All / Select None, plus Cancel/Done. No
+/// search-within-popover.
 struct QuickFilterPopover: View {
     /// The column this popover is filtering (for the title and the callback).
     let columnName: String
@@ -48,10 +48,10 @@ struct QuickFilterPopover: View {
 
     /// The set the checklist starts pre-checked/unchecked against — mirrors
     /// `DataGridCoordinator.excludedValues[columnName]` at popover-open time.
-    @State private var excluded: Set<String>
+    @State private var excluded: Set<FilterValue>
 
     /// Called with the final excluded set when the user commits (Done).
-    let onApply: (Set<String>) -> Void
+    let onApply: (Set<FilterValue>) -> Void
 
     /// Called when the user dismisses without committing (Cancel).
     let onCancel: () -> Void
@@ -59,8 +59,8 @@ struct QuickFilterPopover: View {
     init(
         columnName: String,
         loader: DistinctValuesLoader,
-        initiallyExcluded: Set<String>,
-        onApply: @escaping (Set<String>) -> Void,
+        initiallyExcluded: Set<FilterValue>,
+        onApply: @escaping (Set<FilterValue>) -> Void,
         onCancel: @escaping () -> Void
     ) {
         self.columnName = columnName
@@ -70,18 +70,26 @@ struct QuickFilterPopover: View {
         self.onCancel = onCancel
     }
 
-    /// The pseudo-value the "(null)" row toggles — matches
-    /// `DataGridCoordinator.nullSentinel` (kept as a separate constant here
-    /// so this view has no compile-time dependency direction issue; the two
-    /// are asserted equal in tests).
-    static let nullRowValue = DataGridCoordinator.nullSentinel
-
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(columnName)
                 .font(.headline)
                 .lineLimit(1)
                 .padding(EdgeInsets(top: 10, leading: 12, bottom: 6, trailing: 12))
+
+            HStack(spacing: 12) {
+                Button("Select All") {
+                    excluded = FilterValue.selectingAll(values: loader.values ?? [], excluded: excluded)
+                }
+                Button("Select None") {
+                    excluded = FilterValue.selectingNone(values: loader.values ?? [], excluded: excluded)
+                }
+                Spacer()
+            }
+            .buttonStyle(.link)
+            .controlSize(.small)
+            .disabled(loader.values == nil)
+            .padding(EdgeInsets(top: 0, leading: 12, bottom: 6, trailing: 12))
 
             Divider()
 
@@ -92,9 +100,9 @@ struct QuickFilterPopover: View {
             Group {
                 if let values = loader.values {
                     List {
-                        checkRow(label: "(null)", value: Self.nullRowValue)
+                        checkRow(label: "(null)", value: .null)
                         ForEach(values, id: \.self) { value in
-                            checkRow(label: value, value: value)
+                            checkRow(label: value == "(null)" ? "\"(null)\"" : value, value: .text(value))
                         }
                     }
                     .listStyle(.plain)
@@ -126,7 +134,7 @@ struct QuickFilterPopover: View {
         .frame(width: 260)
     }
 
-    private func checkRow(label: String, value: String) -> some View {
+    private func checkRow(label: String, value: FilterValue) -> some View {
         Toggle(isOn: Binding(
             get: { !excluded.contains(value) },
             set: { isIncluded in

@@ -2,6 +2,7 @@
 .swiftpm/
 DerivedData/
 data/bench/
+data/cdisc-examples/
 rust/tvtv-vortex/target/
 rust/tvtv-vortex/include/
 *.xcuserstate
@@ -14,3 +15,6 @@ dist/
 
 # macOS Finder metadata
 .DS_Store
+
+# Per-Xcode-version derived data (e.g. build/xcode-26/)
+build/xcode-*/

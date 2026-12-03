@@ -6,6 +6,27 @@ import DuckDB
 import Foundation
 import Observation
 
+/// A quick-filter value, with SQL NULL distinct from all display strings.
+public enum FilterValue: Hashable, Sendable {
+    case null
+    case text(String)
+
+    public static func checklistValues(_ values: [String]) -> [FilterValue] {
+        [.null] + values.map(FilterValue.text)
+    }
+
+    /// Select All: include every listed value and SQL NULL, leaving any
+    /// exclusions for values outside the capped list unchanged.
+    static func selectingAll(values: [String], excluded: Set<FilterValue>) -> Set<FilterValue> {
+        excluded.subtracting(checklistValues(values))
+    }
+
+    /// Select None: exclude every listed value and SQL NULL.
+    static func selectingNone(values: [String], excluded: Set<FilterValue>) -> Set<FilterValue> {
+        excluded.union(checklistValues(values))
+    }
+}
+
 /// Minimal description of a grid column: its display name, its stable SOURCE
 /// index (identity in `ColumnLayout`'s width/`setWidth` space), and its SQL
 /// type (e.g. "VARCHAR", "BIGINT") -- shown in the header as "NAME (TYPE)".
@@ -13,17 +34,20 @@ import Observation
 /// `type` defaults to `""` (both existing call sites and every pre-existing
 /// test construct `ColumnInfo` without it) so this stays source-compatible;
 /// only the two schema probes (`DataGridCoordinator.columnInfos(forView:)`
-/// and `TVTVApp/DataSource.columnInfos(forView:connection:)`) populate it for
+/// and `DataSource.columnInfos(forView:connection:labels:)`) populate it for
 /// real, from the duckdb-swift result's `underlyingDatabaseType`.
 public struct ColumnInfo: Equatable, Sendable {
     public let name: String
     public let sourceIndex: Int
     public let type: String
+    /// Human-readable description, separate from the physical column name.
+    public let label: String?
 
-    public init(name: String, sourceIndex: Int, type: String = "") {
+    public init(name: String, sourceIndex: Int, type: String = "", label: String? = nil) {
         self.name = name
         self.sourceIndex = sourceIndex
         self.type = type
+        self.label = label
     }
 
     /// Maps a duckdb-swift `DatabaseType` to the uppercase SQL-ish name shown
@@ -188,7 +212,7 @@ public final class DataGridCoordinator {
 
     /// The fixed view name `runQuery` creates/switches the grid to: always a
     /// view literally named `query_result`.
-    public static let queryResultView = "query_result"
+    public nonisolated static let queryResultView = "query_result"
 
     // MARK: Dependencies
 
@@ -212,6 +236,33 @@ public final class DataGridCoordinator {
 
     /// Total row count of the current view (0 before the first `switchTo`).
     public var totalRowCount: Int { rowStore?.totalRowCount ?? 0 }
+
+    /// Row count of the current view BEFORE the quick-filter WHERE — so the
+    /// status bar can show "N of M rows" while a filter is active. Captured
+    /// whenever a store is built without a WHERE clause (every `switchTo`
+    /// starts that way).
+    public private(set) var unfilteredRowCount: Int = 0
+
+    /// Number of rows selected in the grid (0 after every rebuild — a new
+    /// sort/filter/view means new row indices, so the selection is dropped).
+    public private(set) var selectedRowCount: Int = 0
+    private var selectedRowIndex: Int?
+
+    /// The 1-based display position of the selected row, or the first visible
+    /// row when nothing is selected. Empty views have no current row.
+    public var currentRowNumber: Int? {
+        guard totalRowCount > 0 else { return nil }
+        return (selectedRowIndex ?? visibleFirstRow) + 1
+    }
+
+    /// Select and reveal a 1-based row in the current sort/filter order.
+    @discardableResult
+    public func goToRow(_ number: Int) -> Bool {
+        guard number > 0, number <= totalRowCount, let gridView else { return false }
+        gridView.selectRows(IndexSet(integer: number - 1))
+        gridView.focusTable()
+        return true
+    }
 
     // MARK: Generation protocol state
 
@@ -253,7 +304,7 @@ public final class DataGridCoordinator {
 
     /// Name of the materialized, mutable table the grid pages over while
     /// editing. Created lazily by `beginEditing()` from the opened file's view.
-    public static let editView = "data_edit"
+    public nonisolated static let editView = "data_edit"
 
     /// True once the grid has been switched to the mutable `editView` (cells
     /// are editable). Also drives `RowStore(includesRowID:)` in `rebuildStore`.
@@ -262,9 +313,9 @@ public final class DataGridCoordinator {
     /// True when there are edits not yet written back to a file.
     public private(set) var isDirty: Bool = false
 
-    /// The file view (`data`) `editView` was materialized from — retained for
-    /// diagnostics / a future "revert to file".
-    private var editSourceView: String?
+    /// Private column in the edit table used for paging and writes. A source
+    /// column named `rowid` shadows DuckDB's pseudocolumn, so do not use it.
+    public private(set) var editRowKey: String?
 
     /// Undo history of applied edits: (rowid, source column index, prior cell).
     private var editUndoStack: [(rowID: Int64, sourceIndex: Int, old: Cell)] = []
@@ -277,25 +328,9 @@ public final class DataGridCoordinator {
 
     // MARK: Filter state
 
-    /// Sentinel string representing SQL NULL inside a column's exclusion
-    /// set. `excludedValues[name]` is a set of "real" VARCHAR-cast values
-    /// (as returned by `fetchDistinctValues`, which itself never returns
-    /// NULL) optionally UNIONed with this sentinel — the pseudo-value the
-    /// filter popover's "(null)" row toggles. `buildWhereClause` splits a
-    /// column's set back into "real values" vs. "this sentinel" to choose
-    /// among the three branches described in its own doc.
-    ///
-    /// Simplifying assumption (documented): a data column whose actual
-    /// VARCHAR-cast value is literally the string `"(null)"` would be
-    /// indistinguishable from an excluded NULL. Accepted as out of scope for
-    /// this milestone.
-    public static let nullSentinel = "(null)"
-
-    /// Per-column excluded values (column name → excluded string values,
-    /// optionally including `nullSentinel`). Empty means "no filter" for
-    /// that column; a column with an empty set is never stored (see
-    /// `setExcluded`).
-    public private(set) var excludedValues: [String: Set<String>] = [:]
+    /// Values unchecked in each column's filter. Missing or empty sets mean
+    /// no filter for the column.
+    public private(set) var excludedValues: [String: Set<FilterValue>] = [:]
 
     /// Cache of `fetchDistinctValues` results, keyed by column name.
     /// Cleared on `switchTo` (new view ⇒ stale values); NOT invalidated by
@@ -305,6 +340,26 @@ public final class DataGridCoordinator {
     private var distinctValueCache: [String: [String]] = [:]
 
     // MARK: Search state
+
+    public var searchableColumns: [ColumnInfo] { currentColumns }
+
+    /// Source index of the scoped column; nil searches all columns.
+    public private(set) var searchColumnIndex: Int?
+
+    public func setSearchColumn(_ sourceIndex: Int?) {
+        if let sourceIndex, !currentColumns.contains(where: { $0.sourceIndex == sourceIndex }) { return }
+        guard searchColumnIndex != sourceIndex else { return }
+        searchColumnIndex = sourceIndex
+        recomputeMatches()
+        recomputeColumnNameMatches()
+        revealSearchColumn()
+    }
+
+    private func revealSearchColumn() {
+        guard let searchColumnIndex,
+              let displayIndex = columnLayout?.displayIndex(sourceIndex: searchColumnIndex) else { return }
+        gridView?.scrollToColumn(displayIndex)
+    }
 
     /// Cell search term, set by the toolbar search field. Setting this
     /// recomputes `searchTermLower` and re-scans currently LOADED rows for
@@ -405,6 +460,7 @@ public final class DataGridCoordinator {
         // and drops the dirty/undo state.
         isEditing = (view == Self.editView)
         if !isEditing {
+            editRowKey = nil
             isDirty = false
             editUndoStack = []
         }
@@ -435,6 +491,7 @@ public final class DataGridCoordinator {
         // either way — via the `didSet` when a search was active, or
         // because nothing needed clearing when it wasn't.
         searchTerm = ""
+        searchColumnIndex = nil
 
         // A real view switch gets a fresh layout (the new column set may
         // differ entirely) and a fresh header built against it —
@@ -457,13 +514,17 @@ public final class DataGridCoordinator {
     public func beginEditing() -> Bool {
         if isEditing { return true }
         guard let source = currentView, source != Self.editView, !isQueryResult else { return false }
+        let names = Set(currentColumns.map { $0.name.lowercased() })
+        var key = "__tvtv_row_key"
+        while names.contains(key) { key += "_" }
         do {
             try connection.execute(
-                "CREATE OR REPLACE TABLE \"\(Self.editView)\" AS SELECT * FROM \"\(source)\"")
+                "CREATE OR REPLACE TABLE \(Self.quoteIdentifier(Self.editView)) AS "
+                + "SELECT *, row_number() OVER () - 1 AS \(Self.quoteIdentifier(key)) FROM \(Self.quoteIdentifier(source))")
         } catch {
             return false
         }
-        editSourceView = source
+        editRowKey = key
         isEditing = true
         isDirty = false
         editUndoStack = []
@@ -491,21 +552,31 @@ public final class DataGridCoordinator {
 
         editUndoStack.append((rowID, sourceColumnIndex, old))
         isDirty = true
-        store.invalidatePage(containing: row)
-        store.ensureLoaded(around: row)
+        refreshEditedRows()
         return true
     }
 
     /// Undo the most recent edit (⌘Z). Re-applies the prior value by rowid and
     /// reloads the visible rows so the change shows.
     public func undoEdit() {
-        guard isEditing, let store = rowStore, let last = editUndoStack.popLast(),
-              let column = currentColumns.first(where: { $0.sourceIndex == last.sourceIndex })
+        guard isEditing, let last = editUndoStack.last,
+              let column = currentColumns.first(where: { $0.sourceIndex == last.sourceIndex }),
+              writeCell(rowID: last.rowID, columnName: column.name, value: last.old)
         else { return }
-        _ = writeCell(rowID: last.rowID, columnName: column.name, value: last.old)
+        editUndoStack.removeLast()
         isDirty = !editUndoStack.isEmpty
-        store.invalidatePage(containing: visibleFirstRow)
-        store.ensureLoaded(around: visibleFirstRow)
+        refreshEditedRows()
+    }
+
+    private func refreshEditedRows() {
+        let row = gridView?.firstVisibleDisplayRow ?? visibleFirstRow
+        distinctValueCache = [:]
+        rebuildStore(spec: QuerySpec(whereClause: buildWhereClause(), orderBy: buildOrderByClause()))
+        if totalRowCount > 0 {
+            let target = min(row, totalRowCount - 1)
+            gridView?.restoreTopRowOnLayout(target)
+            rowStore?.ensureLoaded(around: target)
+        }
     }
 
     /// Mark the current edits as saved (called after a successful write-back).
@@ -526,7 +597,8 @@ public final class DataGridCoordinator {
     /// string literals (or NULL) and rely on DuckDB casting to the column type;
     /// a cast failure returns false rather than throwing.
     private func writeCell(rowID: Int64, columnName: String, value: Cell) -> Bool {
-        let col = columnName.replacingOccurrences(of: "\"", with: "\"\"")
+        guard let key = editRowKey else { return false }
+        let col = Self.quoteIdentifier(columnName)
         let setExpr: String
         switch value {
         case .null:
@@ -536,7 +608,7 @@ public final class DataGridCoordinator {
         }
         do {
             try connection.execute(
-                "UPDATE \"\(Self.editView)\" SET \"\(col)\" = \(setExpr) WHERE rowid = \(rowID)")
+                "UPDATE \"\(Self.editView)\" SET \(col) = \(setExpr) WHERE \(Self.quoteIdentifier(key)) = \(rowID)")
             return true
         } catch {
             return false
@@ -585,9 +657,17 @@ public final class DataGridCoordinator {
         matchingColumnIndices = []
         currentMatch = nil
 
-        let store = RowStore(connection: connection, view: view, pageSize: Self.pageSize, spec: spec,
-                             includesRowID: isEditing)
+        var effectiveSpec = spec
+        if let key = editRowKey {
+            let keyOrder = Self.quoteIdentifier(key) + " ASC"
+            effectiveSpec.orderBy += (spec.orderBy.isEmpty ? " ORDER BY " : ", ") + keyOrder
+        }
+        let store = RowStore(connection: connection, view: view, pageSize: Self.pageSize, spec: effectiveSpec,
+                             rowKeyColumn: editRowKey)
         self.rowStore = store
+        if spec.whereClause.isEmpty { unfilteredRowCount = store.totalRowCount }
+        selectedRowCount = 0
+        selectedRowIndex = nil
 
         // GridTableView holds its RowStore as a `let`, so a new query always
         // means a new grid instance. The header, though, can be reused
@@ -596,17 +676,25 @@ public final class DataGridCoordinator {
         // `headerView` beforehand when a fresh one is actually needed.
         let grid = GridTableView(rowStore: store, columnLayout: layout)
         grid.searchTermLower = searchTermLower
+        grid.searchColumnIndex = searchColumnIndex
         grid.currentMatch = nil
         grid.editingEnabled = isEditing
         grid.onCommitEdit = { [weak self] row, displayColumn, text in
             self?.commitInlineEdit(row: row, displayColumn: displayColumn, text: text)
         }
-        let header = headerView
-            ?? GridTableHeaderView(
-                columnLayout: layout,
-                columnNames: currentColumns.map(\.name),
-                columnTypes: currentColumns.map(\.type)
-            )
+        grid.onSelectionChanged = { [weak self, weak grid] count in
+            guard let self, let grid, grid === self.gridView else { return }
+            self.selectedRowCount = count
+            self.selectedRowIndex = grid.selectedRowIndex
+        }
+        let header = headerView ?? GridTableHeaderView(
+            columnLayout: layout,
+            columnNames: currentColumns.map(\.name),
+            columnTypes: currentColumns.map(\.type),
+            columnLabels: currentColumns.reduce(into: [:]) { labels, column in
+                labels[column.sourceIndex] = column.label
+            }
+        )
         header.columnLayout = layout
         self.gridView = grid
         self.headerView = header
@@ -739,8 +827,7 @@ public final class DataGridCoordinator {
         // held strongly by the just-presented `content`/popover, so it's
         // safe to update even though this method has already returned.
         guard loader.values == nil else { return }
-        fetchDistinctValuesAsync(forColumn: name) { [weak self, weak loader] values in
-            self?.distinctValueCache[name] = values
+        loadFilterValues(forColumn: name) { [weak loader] values in
             loader?.values = values
         }
     }
@@ -821,6 +908,19 @@ public final class DataGridCoordinator {
         return values
     }
 
+    public func loadFilterValues(forColumn name: String, completion: @escaping @MainActor ([String]) -> Void) {
+        if let cached = distinctValueCache[name] {
+            completion(cached)
+            return
+        }
+        let generation = switchGeneration
+        fetchDistinctValuesAsync(forColumn: name) { [weak self] values in
+            guard let self, self.switchGeneration == generation else { return }
+            self.distinctValueCache[name] = values
+            completion(values)
+        }
+    }
+
     /// Async counterpart to `fetchDistinctValues`, and the one
     /// `presentFilterPopover` actually calls (see that method's "Perf" doc):
     /// runs the identical DISTINCT query on a background queue instead of
@@ -888,7 +988,7 @@ public final class DataGridCoordinator {
     /// `WHERE` (combined with the current `ORDER BY`, so filtering preserves
     /// the active sort) — via `rebuildStore`, the same generation-safe path
     /// `switchTo`/`toggleSort` use.
-    public func setExcluded(_ values: Set<String>, forColumn name: String) {
+    public func setExcluded(_ values: Set<FilterValue>, forColumn name: String) {
         if values.isEmpty {
             excludedValues.removeValue(forKey: name)
         } else {
@@ -910,12 +1010,8 @@ public final class DataGridCoordinator {
     }
 
     /// Builds the ` WHERE …` fragment from `excludedValues`. For each
-    /// filtered column, splits its excluded set into "real" values vs.
-    /// `nullSentinel` and picks one of three branches:
-    ///
-    /// - values only: `"<col>"::VARCHAR NOT IN ('v1','v2',…)`
-    /// - NULL only: `"<col>" IS NOT NULL`
-    /// - values + NULL: `("<col>"::VARCHAR NOT IN (…) AND "<col>" IS NOT NULL)`
+    /// filtered column, splits text and NULL exclusions. `NOT IN` alone
+    /// drops NULL (UNKNOWN), so text-only exclusion explicitly keeps NULL.
     ///
     /// Per-column conditions are joined ` AND `, prefixed ` WHERE `; empty
     /// string if nothing is excluded anywhere. Column names are
@@ -928,8 +1024,11 @@ public final class DataGridCoordinator {
             guard let excluded = excludedValues[name], !excluded.isEmpty else { return nil }
 
             let column = Self.quoteIdentifier(name)
-            let excludesNull = excluded.contains(Self.nullSentinel)
-            let realValues = excluded.subtracting([Self.nullSentinel]).sorted()
+            let excludesNull = excluded.contains(.null)
+            let realValues = excluded.compactMap { value -> String? in
+                guard case .text(let text) = value else { return nil }
+                return text
+            }.sorted()
 
             let notInClause: String? = realValues.isEmpty ? nil : {
                 let list = realValues.map { "'\(Self.escapeLiteral($0))'" }.joined(separator: ",")
@@ -941,7 +1040,7 @@ public final class DataGridCoordinator {
             case (let notIn?, true):
                 return "(\(notIn) AND \(isNotNullClause))"
             case (let notIn?, false):
-                return notIn
+                return "(\(column) IS NULL OR \(notIn))"
             case (nil, true):
                 return isNotNullClause
             case (nil, false):
@@ -970,39 +1069,24 @@ public final class DataGridCoordinator {
         }
     }
 
-    /// Run user-provided SQL as the grid's data source:
-    ///
-    /// 1. `DROP VIEW IF EXISTS "query_result"` — so a re-run (or a previously
-    ///    failed run) never trips a "view already exists" error.
-    /// 2. `CREATE OR REPLACE TEMP VIEW "query_result" AS <sql>` — `sql` is
-    ///    spliced in VERBATIM as the view body (it is a query, not a string
-    ///    literal, so it is never escaped/quoted).
-    /// 3. A `SELECT * FROM query_result LIMIT 0` schema probe (the same
-    ///    pattern `DataSource.columnInfos` uses for the `data` view) builds
-    ///    `[ColumnInfo]`.
-    /// 4. `switchTo(view: "query_result", columns:)` swaps the grid over.
-    ///
-    /// On any failure (bad SQL, unreadable schema), throws `QueryError` and
-    /// returns WITHOUT calling `switchTo` — the grid keeps showing whatever
-    /// view it showed before this call. The DROP-first step means a failed
-    /// `CREATE` never leaves a half-built `query_result` view lying around
-    /// either.
+    /// Replace the result and validate its schema before switching the grid.
+    /// A failed rerun rolls back to the previous query's view.
     public func runQuery(_ sql: String) async throws {
+        let columns: [ColumnInfo]
         do {
-            try connection.execute("DROP VIEW IF EXISTS \(Self.quoteIdentifier(Self.queryResultView))")
-            try connection.execute(
-                "CREATE OR REPLACE TEMP VIEW \(Self.quoteIdentifier(Self.queryResultView)) AS \(sql)")
+            try connection.execute("BEGIN TRANSACTION")
+            do {
+                try connection.execute(
+                    "CREATE OR REPLACE TEMP VIEW \(Self.quoteIdentifier(Self.queryResultView)) AS \(sql)")
+                columns = try columnInfos(forView: Self.queryResultView)
+                try connection.execute("COMMIT")
+            } catch {
+                try? connection.execute("ROLLBACK")
+                throw error
+            }
         } catch {
             throw QueryError.executionFailed("\(error)")
         }
-
-        let columns: [ColumnInfo]
-        do {
-            columns = try columnInfos(forView: Self.queryResultView)
-        } catch {
-            throw QueryError.executionFailed("Could not read result schema: \(error)")
-        }
-
         switchTo(view: Self.queryResultView, columns: columns)
     }
 
@@ -1034,6 +1118,11 @@ public final class DataGridCoordinator {
     /// cells, matching "empty means no active search" throughout this type).
     func matches(inRow values: [Cell]) -> [Int] {
         guard !searchTermLower.isEmpty else { return [] }
+        if let index = searchColumnIndex {
+            guard values.indices.contains(index), case .text(let string) = values[index],
+                  string.lowercased().contains(searchTermLower) else { return [] }
+            return [index]
+        }
         var result: [Int] = []
         for (index, cell) in values.enumerated() {
             guard case .text(let string) = cell, string.lowercased().contains(searchTermLower) else { continue }
@@ -1055,7 +1144,8 @@ public final class DataGridCoordinator {
     /// If the previously-focused match is still present in the new list, it
     /// stays focused (recomputing after a page load shouldn't yank focus
     /// away from where the user is looking); otherwise focus moves to the
-    /// first match, or `nil` if there are none.
+    /// first match, or `nil` if there are none. The current column scope
+    /// applies to both navigation and the visible cell highlights.
     private func recomputeMatches() {
         let previousMatch = currentMatch
         var newMatchList: [(row: Int, col: Int)] = []
@@ -1082,6 +1172,7 @@ public final class DataGridCoordinator {
         }
 
         gridView?.searchTermLower = searchTermLower
+        gridView?.searchColumnIndex = searchColumnIndex
         gridView?.currentMatch = currentMatch
         gridView?.reloadVisible()
     }
@@ -1120,7 +1211,7 @@ public final class DataGridCoordinator {
     /// whichever happened to be first in `currentColumns`' own (source-index)
     /// order.
     private func recomputeColumnNameMatches() {
-        guard !searchTermLower.isEmpty else {
+        guard searchColumnIndex == nil, !searchTermLower.isEmpty else {
             matchingColumnNameIndices = []
             headerView?.searchedColumns = []
             return
@@ -1141,9 +1232,8 @@ public final class DataGridCoordinator {
 
     /// Moves `currentMatch` forward (`delta == 1`) or backward (`delta ==
     /// -1`) through `matchList`, wrapping around at either end. No-ops when
-    /// there are no matches. Scrolls the new match's row into view (best
-    /// effort — column-level scroll-into-view is not implemented; see the
-    /// report's "scroll-to-match" note).
+    /// there are no matches. Reveals the new match's row and, for a scoped
+    /// search, the selected column.
     private func advanceMatch(by delta: Int) {
         guard !matchList.isEmpty else { return }
         let count = matchList.count
@@ -1159,6 +1249,7 @@ public final class DataGridCoordinator {
 
         gridView?.currentMatch = currentMatch
         gridView?.scrollToRow(currentMatch!.row)
+        revealSearchColumn()
         gridView?.reloadVisible()
     }
 
