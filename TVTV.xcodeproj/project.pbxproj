@@ -15,6 +15,7 @@
 		408F90AEAAD7AA388CB39ACF /* CompletionPopup.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64B722B876103A23551F6DE3 /* CompletionPopup.swift */; };
 		668E7B7F9E1A00144844B5D6 /* TVTVCore in Frameworks */ = {isa = PBXBuildFile; productRef = EE17960882D88C624D4238D4 /* TVTVCore */; };
 		6F63D96F94B88F72F8B64397 /* DataSourceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D99120620E8A7CA9152D006 /* DataSourceTests.swift */; };
+		77FBBCD0FAA97C37042B7A60 /* DocumentWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C9A4B58F889CC16C53F4087 /* DocumentWindow.swift */; };
 		8734CE37170BB991DB8141C0 /* TVTVCore in Frameworks */ = {isa = PBXBuildFile; productRef = EA769547F0EEDC7DD46A07BA /* TVTVCore */; };
 		8A4A2023D9B713E83412AF22 /* TVTVApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 625A6D2A8C43BABF9B54B854 /* TVTVApp.swift */; };
 		8F3CAB1885034EA31E6EAE37 /* DuckDB in Frameworks */ = {isa = PBXBuildFile; productRef = 5DD87FB749BB971835DC1859 /* DuckDB */; };
@@ -66,6 +67,7 @@
 		625A6D2A8C43BABF9B54B854 /* TVTVApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TVTVApp.swift; sourceTree = "<group>"; };
 		64B722B876103A23551F6DE3 /* CompletionPopup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompletionPopup.swift; sourceTree = "<group>"; };
 		6C36B30F5DAE81115067D0AB /* SQLEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SQLEditor.swift; sourceTree = "<group>"; };
+		6C9A4B58F889CC16C53F4087 /* DocumentWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DocumentWindow.swift; sourceTree = "<group>"; };
 		6D83DF9FB51E8A80A5A5CFED /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		76E6AE2FC910897864864B80 /* TVTVCore */ = {isa = PBXFileReference; lastKnownFileType = folder; name = TVTVCore; path = Packages/TVTVCore; sourceTree = SOURCE_ROOT; };
 		792368218FACC45509697170 /* WindowCommandTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WindowCommandTests.swift; sourceTree = "<group>"; };
@@ -144,6 +146,7 @@
 				5F2B43F89AE1B72CC55EE279 /* Assets.xcassets */,
 				64B722B876103A23551F6DE3 /* CompletionPopup.swift */,
 				15E98928B8D3960389DEB305 /* ContentView.swift */,
+				6C9A4B58F889CC16C53F4087 /* DocumentWindow.swift */,
 				3FC703E03DEE2923108D4E01 /* Info.plist */,
 				6C36B30F5DAE81115067D0AB /* SQLEditor.swift */,
 				625A6D2A8C43BABF9B54B854 /* TVTVApp.swift */,
@@ -354,6 +357,7 @@
 			files = (
 				408F90AEAAD7AA388CB39ACF /* CompletionPopup.swift in Sources */,
 				DCA6E2C880A87D9291501F19 /* ContentView.swift in Sources */,
+				77FBBCD0FAA97C37042B7A60 /* DocumentWindow.swift in Sources */,
 				D615A8CCF89B321BF23C8247 /* SQLEditor.swift in Sources */,
 				8A4A2023D9B713E83412AF22 /* TVTVApp.swift in Sources */,
 			);

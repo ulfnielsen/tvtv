@@ -8,15 +8,15 @@ import UniformTypeIdentifiers
 
 private let appLog = Logger(subsystem: "com.tvtv.app", category: "open")
 
-/// The app's single source of truth: one shared in-memory DuckDB
-/// `Database`/`Connection`, and the one `DataGridCoordinator` that drives the
-/// grid. Files are opened by running the open-flow SQL on this
+/// One window's source of truth: its own in-memory DuckDB
+/// `Database`/`Connection`, and the `DataGridCoordinator` that drives that
+/// window's grid. Each `DocumentWindow` owns one, so windows are independent. Files are opened by running the open-flow SQL on this
 /// connection (`DataSource`) and calling `coordinator.switchTo`.
 @MainActor
 @Observable
 final class AppModel {
 
-    /// The single DuckDB connection every open/query runs on.
+    /// The DuckDB connection every open/query in this window runs on.
     private let database: Database
     private let connection: Connection
 
@@ -158,17 +158,32 @@ final class AppModel {
         focusSearchToken += 1
     }
 
-    /// Present a File > Open panel and open the chosen file.
+    /// Present a File > Open panel; the chosen file opens in this window if
+    /// it is empty, otherwise in a new window (`OpenRouter`).
     func openViaPanel() {
+        guard let url = Self.runOpenPanel() else { return }
+        OpenRouter.shared.open(url, preferring: self)
+    }
+
+    /// The File > Open panel. Returns the chosen URL, or nil on cancel.
+    static func runOpenPanel() -> URL? {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        panel.allowedContentTypes = Self.openableExtensions.compactMap {
+        panel.allowedContentTypes = openableExtensions.compactMap {
             UTType(filenameExtension: $0)
         }
-        if panel.runModal() == .OK, let url = panel.url {
-            open(url: url)
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    /// The window is going away: delete the temp parquet backing a
+    /// conversion-based format (Vortex, Dataset-JSON), which no other open
+    /// will supersede now.
+    func close() {
+        if let old = tempParquetURL {
+            try? FileManager.default.removeItem(at: old)
+            tempParquetURL = nil
         }
     }
 
